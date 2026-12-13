@@ -372,6 +372,8 @@ pub(crate) struct Dialogs {
     /// A rule picked whose answer to "Revoice existing measures too?" is
     /// awaited; `Some` shows the question.
     pub(crate) voicing_prompt: Option<grooph_measure::Voicing>,
+    /// The Songs picker's songbook and search (see `songs_panel`).
+    pub(crate) songs: crate::songs_panel::SongsDialog,
 }
 
 /// Something that replaces the working score once unsaved changes are dealt with.

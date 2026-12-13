@@ -30,6 +30,7 @@ egui_extras = { workspace = true }
 log = { workspace = true }
 ron = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 
 # Renderer: wgpu natively; WebGL2 through glow on the web, which leaves out
 # wgpu's WebGPU/WebGL layers and shader translator (about a fifth of the WASM).
@@ -49,11 +50,8 @@ winit = { workspace = true }
 eframe = { workspace = true, features = ["glow"] }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
-web-sys = { workspace = true }
+web-sys = { workspace = true, features = ["Blob", "File", "FileList", "HtmlInputElement"] }
 getrandom = { workspace = true }
-
-[dev-dependencies]
-serde_json = { workspace = true }
 
 [lints]
 workspace = true

@@ -1593,6 +1593,9 @@ impl Grooph {
         if value_row(ui, "📁   Library", "").clicked() {
             self.ui.dialogs.picker = Some(Picker::Library);
         }
+        if value_row(ui, "🎼   Songs", "").clicked() {
+            self.ui.dialogs.picker = Some(Picker::Songs);
+        }
         if value_row(ui, "🔈   Mixer", "").clicked() {
             self.ui.dialogs.picker = Some(Picker::Mixer);
         }
