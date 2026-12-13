@@ -112,6 +112,10 @@ pub(crate) struct PlaybackState {
     /// takes the shifted offset right away, or it would show the content
     /// moved up a row for a frame.
     pub(crate) rows_removed: bool,
+    /// The chord progression's bar that the score's first measure plays
+    /// now: the bar the audio plays, less the measure the cursor is in (see
+    /// `crate::measure_panel::chords_from`). 0 when nothing plays.
+    pub(crate) chords_from: isize,
 }
 
 impl PlaybackState {

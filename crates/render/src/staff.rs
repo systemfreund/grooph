@@ -303,6 +303,7 @@ mod tests {
             bar_rests: false,
             veil_hidden_rests: false,
             chords: None,
+            chords_from: 0,
         }
     }
 

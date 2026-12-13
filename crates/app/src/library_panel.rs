@@ -64,6 +64,7 @@ pub(crate) fn pattern_preview(ui: &mut egui::Ui, score: &Score, width: f32, look
         room_below_em: ROOM_BELOW_EM,
         text_rows: Default::default(),
         chords: None,
+        chords_from: 0,
         bar_rests: true,
         veil_hidden_rests: false,
     };

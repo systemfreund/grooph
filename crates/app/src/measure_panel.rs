@@ -87,6 +87,7 @@ impl Grooph {
             text_rows: self.text_rows(),
             // The chord progression of the link, drawn above the bars.
             chords: self.chords.clone(),
+            chords_from: self.playback_ctl.playback.chords_from,
             // In the metronome every click is its own to tap. The editor
             // shows the whole rest too: its beats keep their places for the
             // cursor and the taps.
@@ -233,6 +234,15 @@ impl Grooph {
         // reaches a swung note exactly when it sounds.
         let playing =
             playback_tick_to_draw.map(|global| timing.to_local(timing.written_global_tick(global)));
+        // The chords follow the bar that plays, not the score's first pass.
+        let audio_bar = match self.playback_ctl.transport_state {
+            TransportState::Playing => {
+                self.playback_ctl.audio.as_mut().and_then(|audio| audio.bar_state()).map(|s| s.bar)
+            }
+            TransportState::Stopped => None,
+        };
+        self.playback_ctl.playback.chords_from =
+            chords_from(audio_bar, playing.map(|(measure, _)| measure));
         let now = ui.input(|i| i.time);
         self.update_guide_anchor(playing, now);
         PanelFrame { timing, playing, guide: self.active_guide(), now }
@@ -826,6 +836,17 @@ struct StaffView<'a> {
 /// shrinks toward the legibility floor to fit it and is laid out again:
 /// nothing above or below the staff (accents, count labels) is then cut off
 /// on a short, wide panel.
+/// The chord progression's bar that the score's first measure plays, when
+/// the audio plays bar `bar` (counted across the loops, from 0) in measure
+/// `measure` of the score: measure `i` then plays bar `bar - measure + i`.
+/// 0 while nothing plays, or the cursor's measure is unknown.
+pub(crate) fn chords_from(bar: Option<u64>, measure: Option<usize>) -> isize {
+    match (bar, measure) {
+        (Some(bar), Some(measure)) => bar as isize - measure as isize,
+        _ => 0,
+    }
+}
+
 fn fit_to_height(score: &Score, opts: StaffOpts, height: f32) -> (StaffOpts, Rc<StaffLayout>) {
     let staff = crate::staff_cache::staff_layout(score, &opts);
     let row_height = staff.room.height() * opts.em;
@@ -1536,6 +1557,7 @@ mod tests {
             room_below_em: ROOM_BELOW_EM,
             text_rows: Default::default(),
             chords: None,
+            chords_from: 0,
             bar_rests: false,
             veil_hidden_rests: false,
         };
@@ -1740,6 +1762,7 @@ mod tests {
             room_below_em: ROOM_BELOW_EM,
             text_rows: Default::default(),
             chords: None,
+            chords_from: 0,
             bar_rests: false,
             veil_hidden_rests: false,
         }
@@ -1761,6 +1784,19 @@ mod tests {
 
     fn wide() -> Rect {
         Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 1.0e4))
+    }
+
+    #[test]
+    fn the_chords_of_the_first_measure_are_the_bar_played_less_the_cursors_measure() {
+        // Bar 9 of a 4-measure score is measure 1 of its third pass.
+        assert_eq!(chords_from(Some(9), Some(1)), 8);
+        // Playing measure 0 of the first pass: the progression's first bar.
+        assert_eq!(chords_from(Some(0), Some(0)), 0);
+        // A loop range played from its second measure: the score's first
+        // measure is one bar before the first one played.
+        assert_eq!(chords_from(Some(0), Some(1)), -1);
+        assert_eq!(chords_from(None, Some(1)), 0);
+        assert_eq!(chords_from(Some(3), None), 0);
     }
 
     #[test]
