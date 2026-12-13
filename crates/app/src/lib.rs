@@ -33,6 +33,8 @@ mod settings;
 mod settings_panel;
 mod share;
 mod shell;
+mod songbook;
+mod songs_panel;
 mod staff_cache;
 mod state;
 mod style;
