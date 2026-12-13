@@ -556,6 +556,7 @@ impl Grooph {
             },
             ramp: self.played_ramp(),
             click: self.played_click_bars(),
+            chords: self.chords.clone(),
             // The metronome plays its click bar and counter rhythm alone.
             played: if self.metronome_mode() {
                 Played::Clicks
