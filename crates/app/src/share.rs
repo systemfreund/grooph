@@ -68,6 +68,7 @@ impl Grooph {
             poly: self.metronome_mode().then(|| self.counter_ratio().map(|(r, _)| r)).flatten(),
             // Opens in the score tab again, whatever its staff.
             score_tab: self.document() == Document::Score,
+            chords: self.chords.clone(),
         }
     }
 
