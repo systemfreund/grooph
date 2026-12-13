@@ -23,6 +23,7 @@
 use crate::schedule::{KitHit, SoundType};
 use crate::wav::{self, SampleData};
 use crate::{AudioSettings, Waveform};
+use grooph_measure::chord::Chord;
 use grooph_measure::{Instrument, Technique};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
@@ -244,6 +245,11 @@ pub(crate) enum Patch {
         noise: Option<Noise>,
         gain: f32,
     },
+    /// A sustained pad: one oscillator per pitch in `hz`, one envelope.
+    Pad {
+        hz: Vec<f32>,
+        gain: f32,
+    },
     /// `rate` scales the playback speed (and pitch): 1.0 is as recorded.
     Sample {
         data: Arc<SampleData>,
@@ -277,12 +283,17 @@ impl SoundType {
             SoundType::SoftBeat
             | SoundType::Ghost
             | SoundType::CountInSoft
-            | SoundType::CounterSoft => Level::Soft,
+            | SoundType::CounterSoft
+            | SoundType::Chord { .. } => Level::Soft,
         }
     }
 
     /// The patch for this hit: the voice's chosen sound at this hit's level.
     pub(crate) fn patch(self, settings: &AudioSettings) -> Patch {
+        // A chord's pitches come from the progression: see `chord_patch`.
+        if let SoundType::Chord { .. } = self {
+            return Patch::Pad { hz: Vec::new(), gain: 0.0 };
+        }
         if let SoundType::Kit(hit) = self {
             let gain = self.profile(settings).gain;
             return Patch::Sample { data: kit_samples(hit).at(hit.level).data(), rate: 1.0, gain };
@@ -303,6 +314,40 @@ impl SoundType {
             None => click(self, settings),
         }
     }
+}
+
+/// Level of the chord pad against the clicks: well below them, so the
+/// click stays the lead.
+pub(crate) const CHORD_GAIN: f32 = 0.12;
+
+/// MIDI note of the chord's bass: C3, so the bass sits in octave 3.
+const CHORD_BASS_MIDI: u8 = 48;
+
+/// The MIDI notes of `chord` in close position: the bass (the slash
+/// chord's, else the root) in octave 3, every other chord tone above it
+/// within an octave, ascending. C is 48, 52, 55; Am7 57, 60, 64, 67.
+pub(crate) fn voicing(chord: &Chord) -> Vec<u8> {
+    let bass = chord.bass.unwrap_or(chord.root) % 12;
+    let low = CHORD_BASS_MIDI + bass;
+    let mut notes = vec![low];
+    for pitch_class in chord.pitch_classes() {
+        if pitch_class != bass {
+            notes.push(low + (pitch_class + 12 - bass) % 12);
+        }
+    }
+    notes.sort_unstable();
+    notes
+}
+
+/// The pad that sounds `chord`, at the chord sound's level.
+pub(crate) fn chord_patch(chord: &Chord) -> Patch {
+    let hz = voicing(chord).into_iter().map(midi_hz).collect();
+    Patch::Pad { hz, gain: CHORD_GAIN }
+}
+
+/// Frequency of a MIDI note, A4 (69) = 440 Hz.
+fn midi_hz(note: u8) -> f32 {
+    440.0 * 2f32.powf((f32::from(note) - 69.0) / 12.0)
 }
 
 /// The kit's recordings for `hit`'s instrument and technique. The snare has
@@ -370,6 +415,16 @@ mod tests {
     use grooph_measure::click::ClickBars;
 
     #[test]
+    fn chord_voicings_sit_in_close_position_around_middle_c() {
+        let voiced = |symbol: &str| voicing(&Chord::parse(symbol).unwrap());
+        // The bass in octave 3 (C3 = 48), the other tones above it within an octave.
+        assert_eq!(voiced("C"), vec![48, 52, 55]);
+        assert_eq!(voiced("Am7"), vec![57, 60, 64, 67]);
+        // A slash chord's bass is the lowest note, here the B of G7/B.
+        assert_eq!(voiced("G7/B"), vec![59, 62, 65, 67]);
+    }
+
+    #[test]
     fn click_patch_matches_the_sound_settings() {
         let settings = AudioSettings {
             metronome_sound: Sound::Click,
@@ -414,7 +469,7 @@ mod tests {
                 AudioSettings { counter_sound, metronome_sound, ..AudioSettings::default() };
             match SoundType::CounterMedium.patch(&settings) {
                 Patch::Sample { data, rate, .. } => Some((data, rate)),
-                Patch::Click { .. } => None,
+                Patch::Click { .. } | Patch::Pad { .. } => None,
             }
         };
         // Claves against claves play higher, against the click as recorded.
@@ -515,7 +570,7 @@ mod tests {
             .into_iter()
             .filter_map(|sound| match sound.patch(&settings) {
                 Patch::Sample { data, .. } => Some(data),
-                Patch::Click { .. } => None,
+                Patch::Click { .. } | Patch::Pad { .. } => None,
             })
             .collect();
         let (high, low) = (SampleId::ClavesHigh.data(), SampleId::ClavesLow.data());

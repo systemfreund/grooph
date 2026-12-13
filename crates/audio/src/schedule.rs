@@ -1,3 +1,4 @@
+use grooph_measure::chord::{Chord, ChordProgression};
 use grooph_measure::click::{ClickBars, ClickLevel};
 use grooph_measure::generator::Subdivision;
 use grooph_measure::ghost::ghost_onsets;
@@ -8,7 +9,7 @@ use grooph_measure::{Instrument, Score, Technique, VoiceBar};
 use std::collections::BTreeMap;
 
 use crate::AudioSettings;
-use crate::sounds::Level;
+use crate::sounds::{CHORD_GAIN, Level};
 use crate::trainer::GapMute;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -34,6 +35,12 @@ pub(crate) enum SoundType {
     CounterSoft,
     /// A head of a drum kit score, played on the kit.
     Kit(KitHit),
+    /// A chord of the progression (see [`Schedule::with_chords`]): the
+    /// `slot`th chord of global bar `bar`, bars counted across score loops.
+    Chord {
+        bar: u64,
+        slot: u8,
+    },
 }
 
 /// One head of the drum kit: what is hit, how and how hard.
@@ -88,9 +95,11 @@ impl SoundType {
             SoundType::CountIn | SoundType::CountInSoft => false,
             SoundType::Downbeat | SoundType::PrimaryBeat | SoundType::SoftBeat => true,
             SoundType::CounterStrong | SoundType::CounterMedium | SoundType::CounterSoft => true,
-            SoundType::AccentedBeat | SoundType::Beat | SoundType::Ghost | SoundType::Kit(_) => {
-                mute == GapMute::Everything
-            }
+            SoundType::AccentedBeat
+            | SoundType::Beat
+            | SoundType::Ghost
+            | SoundType::Kit(_)
+            | SoundType::Chord { .. } => mute == GapMute::Everything,
         }
     }
 
@@ -103,7 +112,7 @@ impl SoundType {
             | SoundType::CounterMedium
             | SoundType::CounterSoft => settings.metronome_muted,
             SoundType::AccentedBeat | SoundType::Beat | SoundType::Ghost => settings.rhythm_muted,
-            SoundType::CountIn | SoundType::CountInSoft => false,
+            SoundType::CountIn | SoundType::CountInSoft | SoundType::Chord { .. } => false,
             SoundType::Kit(_) => settings.kit_muted,
         };
         let profile = match self {
@@ -125,6 +134,7 @@ impl SoundType {
             SoundType::CounterSoft => {
                 SoundProfile { freq_mult: 4.0, gain: COUNTER_SOFT_GAIN * settings.counter }
             }
+            SoundType::Chord { .. } => SoundProfile { freq_mult: 1.0, gain: CHORD_GAIN },
             SoundType::Kit(hit) => SoundProfile {
                 freq_mult: 1.0,
                 gain: hit.level_gain() * settings.kit.of(hit.instrument),
@@ -137,6 +147,8 @@ impl SoundType {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(crate) struct Schedule {
     map: BTreeMap<u64, Vec<SoundType>>,
+    /// The chords sounding over the score, see [`Schedule::with_chords`].
+    chords: Option<ChordProgression>,
 }
 
 impl Schedule {
@@ -179,7 +191,7 @@ impl Schedule {
             }
         }
 
-        Self { map }
+        Self { map, chords: None }
     }
 
     /// A schedule of clicks only ([`Played::Clicks`](crate::Played)): each
@@ -205,7 +217,72 @@ impl Schedule {
                 map.entry(timing.to_global_tick(idx, t)).or_default().push(sound);
             }
         }
-        Self { map }
+        Self { map, chords: None }
+    }
+
+    /// The schedule with `chords` sounding over it: each bar's chords split
+    /// the bar evenly (chord `k` of `n` starts at `k / n` of its ticks), and
+    /// the progression loops over its bars whatever the score's length.
+    pub(crate) fn with_chords(mut self, chords: ChordProgression) -> Self {
+        self.chords = Some(chords);
+        self
+    }
+
+    /// The chord in `slot` of global bar `bar`, if the schedule has chords.
+    pub(crate) fn chord_at(&self, bar: u64, slot: u8) -> Option<Chord> {
+        let chords = self.chords.as_ref().filter(|c| !c.is_empty())?;
+        let bars = chords.len() as u64;
+        chords.chords_at((bar % bars) as usize).get(usize::from(slot)).copied()
+    }
+
+    /// Collect the sounds of the half-open tick interval `[start, end)` of
+    /// score loop `loop_index` (counted from 0 across loops): the triggers
+    /// and the chords starting in it.
+    pub(crate) fn collect(
+        &self,
+        timing: &ScoreTiming,
+        start: u64,
+        end: f64,
+        loop_index: u64,
+        out: &mut Vec<SoundType>,
+    ) {
+        self.collect_in_range(start, end, out);
+        self.collect_chords(timing, start, end, loop_index, out);
+    }
+
+    fn collect_chords(
+        &self,
+        timing: &ScoreTiming,
+        start: u64,
+        end: f64,
+        loop_index: u64,
+        out: &mut Vec<SoundType>,
+    ) {
+        let Some(chords) = self.chords.as_ref().filter(|c| !c.is_empty()) else {
+            return;
+        };
+        let measures = timing.measure_count();
+        if measures == 0 {
+            return;
+        }
+        let bars = chords.len() as u64;
+        // Measures from the one holding `start` on, while they start before `end`.
+        for idx in timing.measure_at_global_tick(start as f64)..measures {
+            let measure_start = timing.measure_start_tick(idx);
+            if measure_start as f64 >= end {
+                break;
+            }
+            let bar = loop_index * measures as u64 + idx as u64;
+            let chords_of_bar = chords.chords_at((bar % bars) as usize);
+            let ticks = u64::from(timing.ticks_per_measure(idx));
+            let n = chords_of_bar.len() as u64;
+            for slot in 0..n {
+                let at = measure_start + slot * ticks / n;
+                if at >= start && (at as f64) < end {
+                    out.push(SoundType::Chord { bar, slot: slot as u8 });
+                }
+            }
+        }
     }
 
     /// Collect all sounds in the half-open tick interval `[start, end)`.
@@ -546,6 +623,69 @@ mod tests {
         let mut out2 = vec![];
         s.collect_in_range(1, 2.0, &mut out2);
         assert!(!out2.contains(&SoundType::Downbeat));
+    }
+
+    /// The chord sounds of `schedule` in loop `loop_index`, as (tick, bar, slot).
+    fn chord_sounds(
+        schedule: &Schedule,
+        timing: &ScoreTiming,
+        loop_index: u64,
+    ) -> Vec<(u64, u64, u8)> {
+        let mut found = Vec::new();
+        for tick in 0..timing.total_loop_ticks() {
+            let mut out = Vec::new();
+            schedule.collect(timing, tick, (tick + 1) as f64, loop_index, &mut out);
+            for sound in out {
+                if let SoundType::Chord { bar, slot } = sound {
+                    found.push((tick, bar, slot));
+                }
+            }
+        }
+        found
+    }
+
+    fn two_bars_with_chords(progression: &str) -> (ScoreTiming, Schedule, u64) {
+        let score = score_of_quarters(&[TimeSignature::FOUR_FOUR; 2]);
+        let timing = ScoreTiming::from_score(&score, 120);
+        let chords = ChordProgression::parse(progression).unwrap();
+        let schedule = Schedule::build(&score, &timing, None, None).with_chords(chords);
+        let bar = timing.ticks_per_measure(0) as u64;
+        (timing, schedule, bar)
+    }
+
+    #[test]
+    fn one_chord_per_bar_sounds_on_the_downbeat_of_each_bar() {
+        let (timing, schedule, bar) = two_bars_with_chords("Am|F");
+        assert_eq!(chord_sounds(&schedule, &timing, 0), vec![(0, 0, 0), (bar, 1, 0)]);
+    }
+
+    #[test]
+    fn two_chords_in_a_bar_split_it_evenly() {
+        let (timing, schedule, bar) = two_bars_with_chords("Am F|C G");
+        assert_eq!(
+            chord_sounds(&schedule, &timing, 0),
+            vec![(0, 0, 0), (bar / 2, 0, 1), (bar, 1, 0), (bar + bar / 2, 1, 1)]
+        );
+    }
+
+    #[test]
+    fn the_progression_loops_over_its_bars_across_score_loops() {
+        // Three bars against a two-bar score: loop 1 plays bars 2 and 3,
+        // and bar 3 is the progression's first bar again.
+        let (timing, schedule, bar) = two_bars_with_chords("Am|F|C");
+        assert_eq!(chord_sounds(&schedule, &timing, 0), vec![(0, 0, 0), (bar, 1, 0)]);
+        assert_eq!(chord_sounds(&schedule, &timing, 1), vec![(0, 2, 0), (bar, 3, 0)]);
+        let root = |bar| schedule.chord_at(bar, 0).map(|c| c.root);
+        assert_eq!((root(2), root(3), root(4)), (Some(0), Some(9), Some(5)));
+    }
+
+    #[test]
+    fn without_chords_the_schedule_has_no_chord_sounds() {
+        let score = score_of_quarters(&[TimeSignature::FOUR_FOUR; 2]);
+        let timing = ScoreTiming::from_score(&score, 120);
+        let schedule = Schedule::build(&score, &timing, None, None);
+        assert!(chord_sounds(&schedule, &timing, 0).is_empty());
+        assert!(schedule.chord_at(0, 0).is_none());
     }
 
     /// The kit hits of a one-measure score, as (tick, instrument,

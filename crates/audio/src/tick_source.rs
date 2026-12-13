@@ -34,11 +34,14 @@ pub(crate) struct TickSource {
     count_in: Option<CountInProgress>,
     /// Bars started since the score's first downbeat, across loops.
     bars: u64,
+    /// Score loops started since the first downbeat (the loop being played
+    /// is `loops`, counted from 0).
+    loops: u64,
 }
 
 impl TickSource {
     pub(crate) fn new(sample_rate: u32) -> Self {
-        Self { cursor: 0.0, sample_rate, count_in: None, bars: 0 }
+        Self { cursor: 0.0, sample_rate, count_in: None, bars: 0, loops: 0 }
     }
 
     /// Cursor for display: global score tick, or a negative tick counting up
@@ -70,6 +73,7 @@ impl TickSource {
     pub(crate) fn restart(&mut self, count_in: Option<&Arc<CountInPlan>>) {
         self.cursor = 0.0;
         self.bars = 0;
+        self.loops = 0;
         self.count_in = count_in
             .filter(|p| p.ticks > 0)
             .map(|plan| CountInProgress { plan: Arc::clone(plan), pos: 0.0 });
@@ -114,7 +118,7 @@ impl TickSource {
             self.count_in = None;
             self.cursor = 0.0;
             let leftover = new_pos - end;
-            schedule.collect_in_range(0, leftover, out);
+            schedule.collect(timing, 0, leftover, 0, out);
             self.cursor = leftover;
             return;
         }
@@ -132,18 +136,20 @@ impl TickSource {
         let mut new_cursor = old_cursor + ticks_per_sample;
 
         let wrapped = new_cursor >= total_ticks;
+        let loop_index = self.loops;
         if wrapped {
-            // 1. [old_cursor, total_ticks)
-            schedule.collect_in_range(old_cursor.ceil() as u64, total_ticks, out);
+            // 1. [old_cursor, total_ticks), still in the loop being played
+            schedule.collect(timing, old_cursor.ceil() as u64, total_ticks, loop_index, out);
 
             // Wrap at score end.
             new_cursor -= total_ticks;
+            self.loops += 1;
 
-            // 2. [0.0, new_cursor)
-            schedule.collect_in_range(0, new_cursor, out);
+            // 2. [0.0, new_cursor) of the next loop
+            schedule.collect(timing, 0, new_cursor, self.loops, out);
         } else {
             // [old_cursor, new_cursor)
-            schedule.collect_in_range(old_cursor.ceil() as u64, new_cursor, out);
+            schedule.collect(timing, old_cursor.ceil() as u64, new_cursor, loop_index, out);
         }
 
         if wrapped || timing.measure_at_global_tick(new_cursor) != measure_idx {
@@ -317,5 +323,32 @@ mod tests {
             fast.advance_one_sample(&timing, &schedule, 1.5, &mut out);
         }
         assert!((fast.cursor() / normal.cursor() - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn chords_sound_once_per_bar_across_score_loops() {
+        use grooph_measure::chord::ChordProgression;
+        // Two bars per loop (2 s each at 120 bpm), three chords in the progression.
+        let score = Score::new(vec![
+            Measure::new(TimeSignature::FOUR_FOUR),
+            Measure::new(TimeSignature::FOUR_FOUR),
+        ]);
+        let timing = ScoreTiming::from_score(&score, 120);
+        let chords = ChordProgression::parse("Am|F|C").unwrap();
+        let schedule = Schedule::build(&score, &timing, None, None).with_chords(chords);
+        let mut src = TickSource::new(1_000);
+        src.restart(None);
+        let mut bars = Vec::new();
+        let mut out = Vec::new();
+        // Just under two loops (8 s): bars 0 to 3, bar 4 not yet.
+        for _ in 0..7_990 {
+            out.clear();
+            src.advance_one_sample(&timing, &schedule, 1.0, &mut out);
+            bars.extend(out.iter().filter_map(|s| match s {
+                SoundType::Chord { bar, .. } => Some(*bar),
+                _ => None,
+            }));
+        }
+        assert_eq!(bars, vec![0, 1, 2, 3]);
     }
 }

@@ -10,15 +10,19 @@
 //! the playback cursor — those concerns live in `tick_source` and the
 //! orchestrator in `lib.rs`.
 
-use crate::rodio_rate;
 use crate::sounds::{Noise, Patch, Tone};
 use crate::wav::SampleData;
+use crate::{Waveform, rodio_rate};
 use rodio::Source;
 use rodio::source::SignalGenerator;
 use rodio::source::noise::WhiteUniform;
 use std::sync::Arc;
 
 type Signal = Box<dyn Iterator<Item = f32> + Send>;
+
+/// Seconds of the pad's attack, and of its linear fade-out to silence.
+const PAD_ATTACK: f32 = 0.02;
+const PAD_DECAY: f32 = 1.5;
 
 enum ActiveVoice {
     /// The synthesized click: one tone plus an optional noise burst, each
@@ -31,6 +35,8 @@ enum ActiveVoice {
         age: f32,
         gain: f32,
     },
+    /// A sustained pad: its oscillators share one attack and fade-out.
+    Pad { oscillators: Vec<Signal>, age: f32, gain: f32 },
     /// An embedded sample, read with linear interpolation at `step` source
     /// frames per output sample.
     Sample { data: Arc<SampleData>, pos: f64, step: f64, gain: f32 },
@@ -66,6 +72,16 @@ impl ActiveVoice {
                     _ => 0.0,
                 };
                 Some((tone_contrib + noise_contrib) * *gain)
+            }
+            ActiveVoice::Pad { oscillators, age, gain } => {
+                *age += dt;
+                let p = *age;
+                if p >= PAD_DECAY {
+                    return None;
+                }
+                let env = (p / PAD_ATTACK).min(1.0) * (1.0 - p / PAD_DECAY);
+                let sum: f32 = oscillators.iter_mut().map(|o| o.next().unwrap_or(0.0)).sum();
+                Some(sum / oscillators.len().max(1) as f32 * env * *gain)
             }
             ActiveVoice::Sample { data, pos, step, gain } => {
                 let i = *pos as usize;
@@ -120,6 +136,19 @@ impl VoiceMixer {
                     (signal, n)
                 });
                 ActiveVoice::Click { tone_signal, tone, noise, age: 0.0, gain }
+            }
+            Patch::Pad { hz, gain } => {
+                let oscillators = hz
+                    .into_iter()
+                    .map(|hz| -> Signal {
+                        Box::new(SignalGenerator::new(
+                            rodio_rate(self.sample_rate),
+                            hz,
+                            Waveform::Triangle.to_rodio(),
+                        ))
+                    })
+                    .collect();
+                ActiveVoice::Pad { oscillators, age: 0.0, gain }
             }
             Patch::Sample { data, rate, gain } => {
                 let step = rate as f64 * data.rate as f64 / self.sample_rate as f64;
@@ -252,5 +281,17 @@ mod tests {
             std::iter::from_fn(|| (!mixer.is_silent()).then(|| mixer.next_sample())).count();
         // 50 output samples plus the one that drops the finished voice.
         assert_eq!(samples, 51);
+    }
+
+    #[test]
+    fn pad_voice_sustains_its_pitches_then_fades_out() {
+        let mut mixer = VoiceMixer::new(8_000);
+        mixer.trigger(Patch::Pad { hz: vec![220.0, 330.0], gain: 0.5 });
+        let early = (0..800).map(|_| mixer.next_sample().abs()).fold(0.0, f32::max);
+        assert!(early > 0.05, "{early}");
+        for _ in 0..(8_000 * 2) {
+            mixer.next_sample();
+        }
+        assert!(mixer.is_silent());
     }
 }
