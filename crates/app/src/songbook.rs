@@ -130,22 +130,33 @@ fn text<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
 /// reads them.
 fn bar_symbols(chords: &str, notes: &mut Notes) -> Result<Vec<String>, String> {
     let chords = chords.trim().trim_matches('|');
-    if chords.contains('(') {
-        notes.alternates = true;
-    }
     chords
         .split('|')
         .enumerate()
         .map(|(index, bar)| {
-            let without_alternates = strip_brackets(bar);
             let mut symbols = Vec::new();
-            for slot in without_alternates.split(',') {
+            for slot in chord_slots(bar) {
                 let slot = slot.trim();
                 if slot.is_empty() {
                     notes.empty_slots = true;
                     continue;
                 }
-                symbols.push(chord_symbol(slot)?);
+                // A parenthesised quality (`Cm(maj7)`) is part of the chord;
+                // any other brackets hold alternates.
+                if let Ok(symbol) = chord_symbol(slot) {
+                    symbols.push(symbol);
+                    continue;
+                }
+                if slot.contains('(') {
+                    notes.alternates = true;
+                }
+                let kept = strip_brackets(slot);
+                let kept = kept.trim();
+                if kept.is_empty() {
+                    notes.empty_slots = true;
+                    continue;
+                }
+                symbols.push(chord_symbol(kept)?);
             }
             if symbols.is_empty() {
                 return Err(format!("bar {} has no chord", index + 1));
@@ -153,6 +164,27 @@ fn bar_symbols(chords: &str, notes: &mut Notes) -> Result<Vec<String>, String> {
             Ok(symbols.join(" "))
         })
         .collect()
+}
+
+/// The chord slots of a bar, split at its commas outside brackets, so an
+/// alternate such as `(Em7,A7)` stays in its slot.
+fn chord_slots(bar: &str) -> Vec<&str> {
+    let mut slots = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (at, c) in bar.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                slots.push(&bar[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    slots.push(&bar[start..]);
+    slots
 }
 
 /// The text without its `( ... )` groups: iReal writes alternate chords there.
@@ -298,6 +330,19 @@ mod tests {
         let song = one(&BASIC.replace("F7|Bb7|F7|C7", "Dmaj7(Em7b5),(A7b9)|Bb7")).unwrap();
         assert_eq!(song.progression.to_string(), "Dmaj7|A#7");
         assert!(song.notes.iter().any(|n| n.contains("alternate")));
+    }
+
+    #[test]
+    fn a_quality_in_parentheses_is_kept() {
+        let song = one(&BASIC.replace("F7|Bb7|F7|C7", "Cm(maj7)|Dm7")).unwrap();
+        assert_eq!(song.progression.to_string(), "Cmmaj7|Dm7");
+        assert!(!song.notes.iter().any(|n| n.contains("alternate")));
+    }
+
+    #[test]
+    fn a_comma_inside_an_alternate_does_not_split_the_bar() {
+        let song = one(&BASIC.replace("F7|Bb7|F7|C7", "Dmaj7(Em7b5,A7)|Bb7")).unwrap();
+        assert_eq!(song.progression.to_string(), "Dmaj7|A#7");
     }
 
     #[test]
