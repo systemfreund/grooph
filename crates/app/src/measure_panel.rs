@@ -82,6 +82,8 @@ impl Grooph {
             room_below_em: ROOM_BELOW_EM,
             // The count labels and the stickings, each on its side.
             text_rows: self.text_rows(),
+            // The chord progression of the link, drawn above the bars.
+            chords: self.chords.clone(),
             // In the metronome every click is its own to tap. The editor
             // shows the whole rest too: its beats keep their places for the
             // cursor and the taps.
@@ -1422,6 +1424,7 @@ mod tests {
             time_signature_first: false,
             room_below_em: ROOM_BELOW_EM,
             text_rows: Default::default(),
+            chords: None,
             bar_rests: false,
             veil_hidden_rests: false,
         };
@@ -1568,6 +1571,7 @@ mod tests {
             time_signature_first: false,
             room_below_em: ROOM_BELOW_EM,
             text_rows: Default::default(),
+            chords: None,
             bar_rests: false,
             veil_hidden_rests: false,
         }
