@@ -20,6 +20,7 @@
 //! | `poly`    | Polyrhythm `n:m` (n clicks in the time of m beat units) the metronome plays against the click bar of `ts`, its counter bar built as the app's picker does (see [`grooph_measure::counter`]); needs `ts` without `r` or the generator |
 //! | `counter` | The counter rhythm written out like `click`, for one whose clicks were edited; otherwise as `poly`. Not together with `poly` |
 //! | `hiderests` | The rests the drum kit's staff of `r` leaves out in bars of two voices: `lower` (the feet's) or `both`; default none ([`HiddenRests`]) |
+//! | `chords`  | A chord progression ([`ChordProgression`]): bars separated by `|`, chords in a bar by `+` (a space); with `ts` or `r`, or on its own; not with the generator. Its bars loop independently of the score's length |
 //! | `p`       | The page `r` was shared from: `score` for the score tab, where it opens again ([`SharedLink::score_tab`]); without it a rhythm of the one line opens on the practice page, a kit's on the score tab |
 //!
 //! Any of `sub`, `lvl`, `bars`, `space` or `seed` selects the generator;
@@ -36,6 +37,7 @@
 //! old 7/8 link at `bpm=140` opens at 70 and plays as fast as it used to. A
 //! score mixing beat units is converted by its first measure.
 
+use grooph_measure::chord::ChordProgression;
 use grooph_measure::click::{ClickLevel, meter_click_bar, subdivision_of, subdivisions};
 use grooph_measure::counter::ratio_of;
 use grooph_measure::counter::{Ratio, counter_bar, counter_ratios, is_ratio_bar, own_ratios};
@@ -71,6 +73,8 @@ pub struct SharedLink {
     /// The score was shared from the score tab and opens there, also on
     /// the one line (`p=score`; needs a score).
     pub score_tab: bool,
+    /// The chord progression (`chords`), looping on its own bars.
+    pub chords: Option<ChordProgression>,
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +122,7 @@ fn parse_query_with_default_version(
     let mut subdivision = None;
     let mut hidden_rests = None;
     let mut score_tab = false;
+    let mut chords = None;
 
     for pair in query.trim_start_matches('?').split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -146,6 +151,7 @@ fn parse_query_with_default_version(
             "poly" => poly = Some(value.parse::<Ratio>().map_err(|e| format!("poly: {e}"))?),
             "hiderests" => hidden_rests = Some(parse_hidden_rests(&value)?),
             "p" => score_tab = parse_page(&value)?,
+            "chords" => chords = Some(value),
             _ => {}
         }
     }
@@ -170,6 +176,12 @@ fn parse_query_with_default_version(
     }
     let generator =
         sub.is_some() || lvl.is_some() || bars.is_some() || space.is_some() || seed.is_some();
+    if generator && chords.is_some() {
+        return Err("chords (chords) do not go with generator parameters; use a rhythm (r) or a time signature (ts)".into());
+    }
+    let chords = chords
+        .map(|text| ChordProgression::parse(&text).map_err(|e| format!("chords: {e}")))
+        .transpose()?;
     let content = if let Some(text) = rhythm {
         if generator {
             return Err("use either a rhythm (r) or generator parameters, not both".into());
@@ -237,10 +249,10 @@ fn parse_query_with_default_version(
         bpm = Some(quarter_bpm(tempo, ts));
     }
 
-    if bpm.is_none() && swing.is_none() && content.is_none() {
+    if bpm.is_none() && swing.is_none() && content.is_none() && chords.is_none() {
         Ok(None)
     } else {
-        Ok(Some(SharedLink { bpm, swing, content, click, counter, poly, score_tab }))
+        Ok(Some(SharedLink { bpm, swing, content, click, counter, poly, score_tab, chords }))
     }
 }
 
@@ -465,12 +477,21 @@ impl SharedLink {
                 None => params.push(("counter", format_bar(bar)?)),
             }
         }
+        if let Some(progression) = &self.chords {
+            params.push(("chords", progression.to_string()));
+        }
         // The version alone opens nothing.
         if params.len() == 1 {
             return Some(base.to_string());
         }
-        let query: Vec<String> =
-            params.iter().map(|(k, v)| format!("{k}={}", percent_encode(v))).collect();
+        let query: Vec<String> = params
+            .iter()
+            .map(|(k, v)| {
+                // A bar line stays readable in the chord progression.
+                let keep: &[u8] = if *k == "chords" { b"|" } else { b"" };
+                format!("{k}={}", percent_encode(v, keep))
+            })
+            .collect();
         Some(format!("{base}?{}", query.join("&")))
     }
 }
@@ -705,7 +726,8 @@ fn hex_value(digit: u8) -> u8 {
 
 /// Encode a query value; keeps the notation's `/`, `:`, `.` and `@` (a
 /// sticking) readable and writes spaces as `+`.
-fn percent_encode(value: &str) -> String {
+/// `keep` lists further bytes written as they are (`|` in `chords`).
+fn percent_encode(value: &str, keep: &[u8]) -> String {
     let mut out = String::with_capacity(value.len());
     for b in value.bytes() {
         match b {
@@ -720,6 +742,7 @@ fn percent_encode(value: &str) -> String {
             | b':'
             | b'@' => out.push(b as char),
             b' ' => out.push('+'),
+            _ if keep.contains(&b) => out.push(b as char),
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -970,6 +993,7 @@ mod tests {
             counter: None,
             poly: None,
             score_tab: false,
+            chords: None,
         };
         let url = generator.to_url("https://grooph.app/").unwrap();
         assert_eq!(
@@ -1269,6 +1293,7 @@ mod tests {
             counter: None,
             poly: None,
             score_tab: false,
+            chords: None,
         };
         let url = link.to_url("https://grooph.app/").unwrap();
         assert_eq!(url, "https://grooph.app/?v=2&bpm=96&r=3/4+%3Eq+t8+t8+r:t8+e+e+%7C+e.+s+q+r:q");
@@ -1425,5 +1450,83 @@ mod tests {
         for seed in 1..=20 {
             run_link_round_trips(seed, 2000);
         }
+    }
+
+    fn chords(text: &str) -> ChordProgression {
+        ChordProgression::parse(text).unwrap()
+    }
+
+    #[test]
+    fn chords_link_with_a_metronome_round_trips() {
+        let link = parse("v=2&bpm=120&ts=4/4&chords=Am|F|C|G");
+        assert_eq!(link.chords, Some(chords("Am|F|C|G")));
+        assert!(matches!(link.content, Some(LinkContent::Metronome(_))));
+        assert_eq!(link.to_url("/").unwrap(), "/?v=2&bpm=120&ts=4/4&chords=Am|F|C|G");
+    }
+
+    #[test]
+    fn chords_link_with_a_rhythm_round_trips() {
+        let link = parse("v=2&bpm=120&r=4/4+q+q+q+q&chords=Am|F");
+        assert_eq!(link.chords, Some(chords("Am|F")));
+        assert!(matches!(link.content, Some(LinkContent::Score(_))));
+        assert_eq!(link.to_url("/").unwrap(), "/?v=2&bpm=120&r=4/4+q+q+q+q&chords=Am|F");
+    }
+
+    #[test]
+    fn chords_stand_after_the_other_parameters() {
+        let link = parse("ts=4/4&swing=58&chords=C&bpm=100");
+        assert_eq!(link.to_url("/").unwrap(), "/?v=2&bpm=100&ts=4/4&swing=58&chords=C");
+    }
+
+    #[test]
+    fn chords_split_bars_on_whitespace_written_as_plus_or_space() {
+        let link = parse("v=2&ts=4/4&chords=Am+F|C");
+        assert_eq!(link.chords, Some(chords("Am F|C")));
+        assert_eq!(link.to_url("/").unwrap(), "/?v=2&ts=4/4&chords=Am+F|C");
+        assert_eq!(parse("v=2&ts=4/4&chords=Am%20F%7CC").chords, Some(chords("Am F|C")));
+    }
+
+    #[test]
+    fn chord_symbols_with_sharps_and_plus_signs_round_trip() {
+        let link = parse("v=2&ts=4/4&chords=C%2B|F%23m7b5/C%23");
+        assert_eq!(link.chords, Some(chords("C+|F#m7b5/C#")));
+        assert_eq!(link.to_url("/").unwrap(), "/?v=2&ts=4/4&chords=C%2B|F%23m7b5/C%23");
+    }
+
+    #[test]
+    fn a_percent_encoded_bar_line_is_read_too() {
+        assert_eq!(parse("ts=4/4&chords=Am%7CF").chords, Some(chords("Am|F")));
+    }
+
+    #[test]
+    fn chords_alone_open_the_progression_and_keep_the_meter() {
+        let link = parse("chords=Am|F");
+        assert_eq!(link.chords, Some(chords("Am|F")));
+        assert!(link.content.is_none());
+        assert_eq!(link.to_url("/").unwrap(), "/?v=2&chords=Am|F");
+    }
+
+    #[test]
+    fn chords_with_generator_parameters_are_rejected() {
+        for query in ["bpm=120&sub=8&chords=Am", "lvl=2&chords=Am", "bars=2&seed=3&chords=Am"] {
+            let err = parse_query(query).unwrap_err();
+            assert!(err.contains("chords"), "{query}: {err}");
+        }
+    }
+
+    #[test]
+    fn invalid_chords_are_reported() {
+        let err = parse_query("ts=4/4&chords=Am|Fxx").unwrap_err();
+        assert!(err.contains("Fxx"), "{err}");
+        assert!(parse_query("ts=4/4&chords=Am||F").unwrap_err().contains("bar 2"));
+        assert!(parse_query("ts=4/4&chords=%20").unwrap_err().contains("chord"));
+    }
+
+    #[test]
+    fn links_without_chords_are_unchanged() {
+        assert_eq!(parse("v=2&bpm=120&ts=4/4").chords, None);
+        assert_eq!(parse("v=2&bpm=120&ts=4/4").to_url("/").unwrap(), "/?v=2&bpm=120&ts=4/4");
+        assert_eq!(parse("r=q+q+q+q").chords, None);
+        assert!(parse_query("chords=").unwrap_err().contains("chord"));
     }
 }
