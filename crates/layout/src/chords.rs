@@ -59,12 +59,14 @@ impl PlacedChord {
 
 /// The smallest share of the chord text's size that [`fit_chords`] shrinks
 /// a crowded bar's chords to. Below it the symbols may overlap.
-pub const MIN_CHORD_SCALE: f32 = 0.6;
+pub const MIN_CHORD_SCALE: f32 = 0.5;
 
 /// The width of a chord symbol per character, in em of its size. An estimate
-/// (the layout has no font metrics): wide enough for the digits, slashes and
-/// sharps of the usual symbols.
-const CHAR_WIDTH_EM: f32 = 0.6;
+/// (the layout has no font metrics): the `m`, the digits and the sharps of
+/// the usual symbols average about 0.7 em.
+const CHAR_WIDTH_EM: f32 = 0.7;
+/// The room kept between a chord and the next, in em of its size.
+const CHORD_GAP_EM: f32 = 0.5;
 
 /// The `slots` of a bar placed at their ticks in the bar's `ticks` map, at
 /// the chord text's `size` (see [`fit_chords`]).
@@ -97,8 +99,8 @@ fn chord_scale(chords: &[PlacedChord], bar_end: f32, base: f32) -> f32 {
         .enumerate()
         .map(|(k, chord)| {
             let end = chords.get(k + 1).map_or(bar_end, |next| next.x);
-            let width = chord.symbol.chars().count() as f32 * CHAR_WIDTH_EM * base;
-            if width <= 0.0 { 1.0 } else { (end - chord.x) / width }
+            let need = (chord.symbol.chars().count() as f32 * CHAR_WIDTH_EM + CHORD_GAP_EM) * base;
+            if need <= 0.0 { 1.0 } else { (end - chord.x) / need }
         })
         .fold(1.0f32, f32::min);
     scale.clamp(MIN_CHORD_SCALE, 1.0)
@@ -182,8 +184,8 @@ mod tests {
     #[test]
     fn a_crowded_bar_shrinks_its_chords_to_fit_before_the_next() {
         // Two chords of 9 characters starting 2 px apart in a 10 px text:
-        // each needs 9 * 0.6 * 10 = 54 px, the first has 2 px until the
-        // second, so the bar shrinks to the minimum.
+        // each needs (9 * 0.7 + 0.5) * 10 = 68 px, the first has 2 px until
+        // the second, so the bar shrinks to the minimum.
         let placed = fitted("C#m7b5/G# C#m7b5/G#", 0.01, 4.0, 10.0);
         let want = 10.0 * MIN_CHORD_SCALE;
         assert!(placed.iter().all(|c| (c.size - want).abs() < 1e-4), "{placed:?}");
@@ -191,15 +193,15 @@ mod tests {
 
     #[test]
     fn the_chords_shrink_to_the_room_they_have_above_the_minimum() {
-        // Chord 1 starts at x 0 and has 4 px before chord 2; a 1-char symbol
-        // needs 0.6 * 10 = 6 px at full size: scale 4 / 6. The bar's chords
-        // share the scale: the second one shrinks too.
+        // Chord 1 starts at x 0 and has 8 px before chord 2; a 1-char symbol
+        // needs (0.7 + 0.5) * 10 = 12 px at full size: scale 8 / 12. The
+        // bar's chords share the scale: the second one shrinks too.
         let mut placed = vec![
             PlacedChord { x: 0.0, symbol: "C".to_owned(), size: 10.0 },
-            PlacedChord { x: 4.0, symbol: "D".to_owned(), size: 10.0 },
+            PlacedChord { x: 8.0, symbol: "D".to_owned(), size: 10.0 },
         ];
         fit_chords(&mut placed, 40.0, 10.0);
-        let want = 10.0 * 4.0 / 6.0;
+        let want = 10.0 * 8.0 / 12.0;
         assert!((placed[0].size - want).abs() < 1e-3, "{placed:?}");
         assert!((placed[1].size - want).abs() < 1e-3, "{placed:?}");
     }

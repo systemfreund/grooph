@@ -2413,14 +2413,14 @@ mod chord_tests {
         assert!(size < base && size > base * MIN_CHORD_SCALE, "{size} of {base}");
         assert!(chords.iter().all(|c| c.size == size));
         for pair in chords.windows(2) {
-            let width = pair[0].symbol.chars().count() as f32 * 0.6 * size;
-            assert!(pair[0].x + width <= pair[1].x + 1e-3, "{chords:?}");
+            let need = (pair[0].symbol.chars().count() as f32 * 0.7 + 0.5) * size;
+            assert!(pair[0].x + need <= pair[1].x + 1e-3, "{chords:?}");
         }
     }
 
     #[test]
     fn a_bar_too_crowded_even_at_the_minimum_keeps_the_minimum() {
-        // Eight of them in the same bar: 17.5 px each, less than the 26 px
+        // Eight of them in the same bar: 17.5 px each, less than the room
         // they need at the minimum, so they keep the minimum and overlap.
         let score = parse_score("2/4 q q").unwrap();
         let progression = ChordProgression::parse(&["C#m7b5/G#"; 8].join(" ")).unwrap();
