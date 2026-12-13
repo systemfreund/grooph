@@ -335,6 +335,21 @@ pub fn draw_stickings(
     }
 }
 
+/// The chord symbols of a bar, each left-aligned at the x of its tick, on the
+/// line of `row` (the chord row above the bar).
+pub fn draw_chords(painter: &Painter, placed: &PlacedMeasure, row: &PlacedTextRow, color: Color32) {
+    let font = FontId::new(row.text_size(), FontFamily::Proportional);
+    for chord in &placed.chords {
+        painter.text(
+            pos2(chord.x, row.lines[0]),
+            Align2::LEFT_CENTER,
+            &chord.symbol,
+            font.clone(),
+            color,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

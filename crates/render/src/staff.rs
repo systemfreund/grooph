@@ -4,7 +4,7 @@
 //! wrap animation across measure boundaries.
 
 use crate::measure::{
-    draw_beat_anchor, draw_count_layer, draw_edit_cursor, draw_notes, draw_stickings,
+    draw_beat_anchor, draw_chords, draw_count_layer, draw_edit_cursor, draw_notes, draw_stickings,
     highlight_color, last_note_split, playback_cursor_entering_x, render_measure_at,
 };
 use eframe::egui;
@@ -154,6 +154,9 @@ pub fn draw_staff(ui: &mut egui::Ui, ctx: &RenderContext) {
                     TextRowKind::Sticking => {
                         draw_stickings(ui.painter(), ctx, placed, row, color);
                     }
+                    TextRowKind::Chord => {
+                        draw_chords(ui.painter(), placed, row, color);
+                    }
                 }
             }
         }
@@ -280,6 +283,7 @@ mod tests {
             text_rows: Default::default(),
             bar_rests: false,
             veil_hidden_rests: false,
+            chords: None,
         }
     }
 
