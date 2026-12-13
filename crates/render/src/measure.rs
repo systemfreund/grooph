@@ -339,6 +339,17 @@ pub fn draw_stickings(
     }
 }
 
+/// The chord symbols of a bar, each left-aligned at the x of its tick, on the
+/// line of `row` (the chord row above the bar).
+pub fn draw_chords(painter: &Painter, placed: &PlacedMeasure, row: &PlacedTextRow, color: Color32) {
+    for chord in &placed.chords {
+        // Each symbol at its own size: a crowded bar shrinks them (see
+        // `grooph_layout::chords::fit_chords`).
+        let font = FontId::new(chord.size, FontFamily::Proportional);
+        painter.text(pos2(chord.x, row.lines[0]), Align2::LEFT_CENTER, &chord.symbol, font, color);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

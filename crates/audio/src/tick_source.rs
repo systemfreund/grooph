@@ -135,7 +135,7 @@ impl TickSource {
             // later.
             self.count_in = None;
             let leftover = new_pos - end;
-            schedule.collect_in_range(loop_start as u64, loop_start + leftover, out);
+            schedule.collect(timing, loop_start as u64, loop_start + leftover, 0, out);
             self.cursor = loop_start + leftover;
             return;
         }
@@ -153,20 +153,22 @@ impl TickSource {
         let mut new_cursor = old_cursor + ticks_per_sample;
         let bar_end = timing.measure_start_tick(measure_idx + 1) as f64;
 
+        // Each interval lies in one bar, numbered as the bars played: the
+        // chords of a bar are told apart by that number.
         if new_cursor >= bar_end {
             // 1. [old_cursor, bar_end)
-            schedule.collect_in_range(old_cursor.ceil() as u64, bar_end, out);
+            schedule.collect(timing, old_cursor.ceil() as u64, bar_end, self.bars, out);
             // On into the next bar of the loop, which may lie elsewhere.
             let next = timing.loop_bars().next_bar(measure_idx, timing.measure_count());
             let next_start = timing.measure_start_tick(next) as f64;
             new_cursor = next_start + (new_cursor - bar_end);
-            // 2. [next_start, new_cursor)
-            schedule.collect_in_range(next_start as u64, new_cursor, out);
             self.bars += 1;
             self.loop_len = timing.loop_bars().len();
+            // 2. [next_start, new_cursor)
+            schedule.collect(timing, next_start as u64, new_cursor, self.bars, out);
         } else {
             // [old_cursor, new_cursor)
-            schedule.collect_in_range(old_cursor.ceil() as u64, new_cursor, out);
+            schedule.collect(timing, old_cursor.ceil() as u64, new_cursor, self.bars, out);
         }
         self.cursor = new_cursor;
     }
@@ -336,6 +338,30 @@ mod tests {
             fast.advance_one_sample(&timing, &schedule, 1.5, &mut out);
         }
         assert!((fast.cursor() / normal.cursor() - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn chords_sound_once_per_bar_across_score_loops() {
+        use grooph_measure::chord::ChordProgression;
+        // Two bars per loop (2 s each at 120 bpm), three chords in the progression.
+        let score = bars_of_quarters(2);
+        let timing = ScoreTiming::from_score(&score, 120);
+        let chords = ChordProgression::parse("Am|F|C").unwrap();
+        let schedule = Schedule::build(&score, &timing, None, None).with_chords(chords);
+        let mut src = TickSource::new(1_000);
+        src.restart(&timing, None);
+        let mut bars = Vec::new();
+        let mut out = Vec::new();
+        // Just under two loops (8 s): bars 0 to 3, bar 4 not yet.
+        for _ in 0..7_990 {
+            out.clear();
+            src.advance_one_sample(&timing, &schedule, 1.0, &mut out);
+            bars.extend(out.iter().filter_map(|s| match s {
+                SoundType::Chord { bar, .. } => Some(*bar),
+                _ => None,
+            }));
+        }
+        assert_eq!(bars, vec![0, 1, 2, 3]);
     }
 
     /// `n` bars of 4/4 quarters.

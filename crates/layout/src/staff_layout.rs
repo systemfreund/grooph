@@ -19,6 +19,7 @@
 //! horizontally scrollable area for that case.
 
 use crate::PlacedGlyph;
+use crate::chords::{PlacedChord, chord_slots, fit_chords, place_chords};
 use crate::pixel_layout::{
     LayoutOpts, MeasureLayout, NoteLayout, build_measure_layout_at, build_measure_layout_with_plan,
     clef_width, min_note_area_width, move_rest, note_advances, note_area_offset, note_lead,
@@ -26,10 +27,11 @@ use crate::pixel_layout::{
 };
 use crate::render_plan::{RenderPlan, RestDisplay, plan_measure_with, rests_only};
 use crate::staff::{Staff, Voicing};
-use crate::text_rows::{PlacedTextRow, TEXT_MARGIN_EM, TextRows};
+use crate::text_rows::{PlacedTextRow, TEXT_MARGIN_EM, TEXT_SIZE_EM, TextRows};
 use crate::tick_map::TickMap;
 use crate::{calculate_shared_x_centers, shared_min_width};
 use egui::{FontId, Pos2, Rect, Vec2, pos2, vec2};
+use grooph_measure::chord::ChordProgression;
 use grooph_measure::duration::s;
 use grooph_measure::grid::DEFAULT_GRID;
 use grooph_measure::{
@@ -82,6 +84,15 @@ pub struct StaffOpts {
     /// instead of not at all: in the editor, where they are still picked
     /// and replaced.
     pub veil_hidden_rests: bool,
+    /// The chord progression of the score: its symbols are drawn above each
+    /// bar, at their ticks, in a row of their own. `None` leaves the layout
+    /// as it is without chords.
+    pub chords: Option<ChordProgression>,
+    /// The progression's bar that the score's first measure plays: measure
+    /// `i` takes the chords of bar `chords_from + i`, wrapping round the
+    /// progression. The playing bar's, so the symbols follow the loop
+    /// played (0 when nothing plays).
+    pub chords_from: isize,
 }
 
 impl StaffOpts {
@@ -160,6 +171,9 @@ pub struct PlacedMeasure {
     pub voices: Vec<MeasureLayout>,
     /// The rows of text along it, as [`StaffOpts::text_rows`] asks for.
     pub text_rows: Vec<PlacedTextRow>,
+    /// The chord symbols above it, each at its tick's x (empty without
+    /// [`StaffOpts::chords`]).
+    pub chords: Vec<PlacedChord>,
     /// Where each tick of it is drawn.
     pub ticks: TickMap,
     pub show_clef: bool,
@@ -218,6 +232,7 @@ impl StaffLayout {
                     staff: _,
                     voices,
                     text_rows,
+                    chords,
                     ticks,
                     show_clef: _,
                     show_time_signature: _,
@@ -226,6 +241,7 @@ impl StaffLayout {
                 ticks.translate(d.x);
                 voices.iter_mut().for_each(|v| v.translate(d));
                 text_rows.iter_mut().for_each(|r| r.translate(d.y));
+                chords.iter_mut().for_each(|c| c.translate(d.x));
             }
         }
     }
@@ -602,7 +618,7 @@ pub fn build_staff_layout(score: &Score, opts: &StaffOpts) -> StaffLayout {
         .map(|(i, voices)| {
             let ink = voices.iter().filter_map(|(l, _)| l.notes_ink()).reduce(|a, b| a.union(b));
             let lines = crate::text_rows::sticking_lines(&score.measures()[i]);
-            crate::text_rows::place(opts.text_rows, lines, ink, 0.0, em)
+            crate::text_rows::place(opts.text_rows, lines, opts.chords.is_some(), ink, 0.0, em)
         })
         .collect();
     let texts = text_rows.iter().fold(RowRoom::NONE, |r, rows| r.max(text_reach_em(rows, em)));
@@ -641,6 +657,17 @@ pub fn build_staff_layout(score: &Score, opts: &StaffOpts) -> StaffLayout {
             })
             .collect();
         let ticks = TickMap::new(&score.measures()[i], &voices, rect);
+        let chords = match &opts.chords {
+            Some(progression) => {
+                let bar_ticks = ticks.bar_ticks();
+                let slots = chord_slots(progression, opts.chords_from + i as isize, bar_ticks);
+                let base = em * TEXT_SIZE_EM;
+                let mut placed = place_chords(&slots, &ticks, base);
+                fit_chords(&mut placed, ticks.x_at_tick(f64::from(bar_ticks)), base);
+                placed
+            }
+            None => Vec::new(),
+        };
         max_row_width = max_row_width.max(width);
         systems.push(SystemLayout {
             y_baseline: rect.center().y + y_offset,
@@ -651,6 +678,7 @@ pub fn build_staff_layout(score: &Score, opts: &StaffOpts) -> StaffLayout {
                 y_offset,
                 voices,
                 text_rows: texts,
+                chords,
                 ticks,
                 staff: score.staff,
                 show_clef: show_clef[i],
@@ -851,6 +879,8 @@ mod tests {
             text_rows: TextRows::default(),
             bar_rests: false,
             veil_hidden_rests: false,
+            chords: None,
+            chords_from: 0,
         }
     }
 
@@ -2241,5 +2271,166 @@ mod tests {
         let triplets = parse_score("2/4 r:t4 r:t4 r:t4").unwrap();
         let staff = build_staff_layout(&triplets, &on);
         assert!(staff.placed(0).unwrap().layout().notes.iter().all(|n| !n.hidden));
+    }
+}
+
+#[cfg(test)]
+mod chord_tests {
+    use super::*;
+    use crate::chords::MIN_CHORD_SCALE;
+    use crate::text_rows::{Side, TEXT_SIZE_EM, TextRowKind};
+    use egui::{FontFamily, FontId};
+    use grooph_measure::chord::ChordProgression;
+    use grooph_measure::notation::parse_score;
+
+    fn opts(chords: Option<ChordProgression>) -> StaffOpts {
+        let em = 20.0;
+        StaffOpts {
+            rect: Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0)),
+            font_id: FontId::new(em, FontFamily::Proportional),
+            pixels_per_point: 1.0,
+            em,
+            y_offset: 0.0,
+            stem_length_factor: 3.5,
+            stem_thickness_factor: 0.1,
+            accent_displacement: 0.0,
+            min_measure_width_em: 6.0,
+            note_width_em: 0.6,
+            system_spacing_em: 0.5,
+            layout_clef_first: true,
+            time_signature_first: false,
+            room_below_em: ROOM_BELOW_EM,
+            text_rows: TextRows::default(),
+            bar_rests: false,
+            veil_hidden_rests: false,
+            chords,
+            chords_from: 0,
+        }
+    }
+
+    #[test]
+    fn without_chords_the_layout_is_the_same_as_before() {
+        let score = parse_score("4/4 q q q q | q q q q").unwrap();
+        let plain = build_staff_layout(&score, &opts(None));
+        for placed in plain.systems.iter().flat_map(|s| &s.measures) {
+            assert!(placed.chords.is_empty());
+            assert!(placed.text_rows.iter().all(|r| r.kind != TextRowKind::Chord));
+        }
+    }
+
+    #[test]
+    fn chords_are_placed_at_their_ticks_in_a_row_above_the_bar() {
+        let score = parse_score("4/4 q q q q | q q q q").unwrap();
+        let progression = ChordProgression::parse("Am F|C").unwrap();
+        let staff = build_staff_layout(&score, &opts(Some(progression)));
+        let bar = |i| staff.placed(i).unwrap();
+
+        // Bar 0 has two chords: the second starts half way through the bar.
+        let first = bar(0);
+        let symbols: Vec<&str> = first.chords.iter().map(|c| c.symbol.as_str()).collect();
+        assert_eq!(symbols, ["Am", "F"]);
+        let half = first.ticks.x_at_tick(f64::from(first.ticks.bar_ticks()) / 2.0);
+        assert!((first.chords[1].x - half).abs() < 1e-3);
+        assert!(first.chords[0].x < first.chords[1].x);
+
+        // Bar 1 has the progression's next bar, one chord at the bar's start.
+        let second = bar(1);
+        assert_eq!(second.chords.len(), 1);
+        assert_eq!(second.chords[0].symbol, "C");
+        assert!((second.chords[0].x - second.ticks.x_at_tick(0.0)).abs() < 1e-3);
+
+        // The symbols have a row of their own above the bar, and the notes
+        // stay where they were.
+        let row = first.text_rows.iter().find(|r| r.kind == TextRowKind::Chord).unwrap();
+        assert_eq!(row.side, Side::Above);
+        assert!(row.bottom() <= first.layout().notes_ink().map_or(f32::MAX, |r| r.top()));
+    }
+
+    #[test]
+    fn a_chord_row_fits_the_room_above_the_staff() {
+        // Stems up reach the room above the staff already: the row above the
+        // notes fits in it, and the staff's other rows keep their room.
+        let score = parse_score("4/4 q q q q").unwrap();
+        let plain = build_staff_layout(&score, &opts(None));
+        let chorded =
+            build_staff_layout(&score, &opts(Some(ChordProgression::parse("Am").unwrap())));
+        assert_eq!(chorded.room, plain.room);
+        let placed = chorded.placed(0).unwrap();
+        let row = placed.text_rows.iter().find(|r| r.kind == TextRowKind::Chord).unwrap();
+        assert!(row.top() >= placed.rect.top());
+        assert!(row.bottom() <= placed.layout().notes_ink().unwrap().top());
+    }
+
+    #[test]
+    fn moving_a_staff_moves_its_chords_with_it() {
+        let score = parse_score("4/4 q q q q").unwrap();
+        let mut staff =
+            build_staff_layout(&score, &opts(Some(ChordProgression::parse("Am").unwrap())));
+        let before = staff.placed(0).unwrap().chords[0].x;
+        staff.translate(vec2(7.0, 3.0));
+        assert!((staff.placed(0).unwrap().chords[0].x - (before + 7.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_chords_follow_the_bar_that_plays() {
+        // Bars: [Am, F] and [C]. Measure 0 plays bar 1 (C), so measure 1
+        // plays bar 2, which wraps to the progression's first bar.
+        let score = parse_score("4/4 q q q q | 4/4 q q q q").unwrap();
+        let progression = ChordProgression::parse("Am F|C").unwrap();
+        let symbols = |from: isize| -> Vec<Vec<String>> {
+            let staff = build_staff_layout(
+                &score,
+                &StaffOpts { chords_from: from, ..opts(Some(progression.clone())) },
+            );
+            (0..2)
+                .map(|i| staff.placed(i).unwrap().chords.iter().map(|c| c.symbol.clone()).collect())
+                .collect()
+        };
+        assert_eq!(symbols(0), [vec!["Am", "F"], vec!["C"]]);
+        assert_eq!(symbols(1), [vec!["C"], vec!["Am", "F"]]);
+        // A count-in or a stopped transport gives 0 or a negative bar: they
+        // wrap too (bar -1 is the progression's last).
+        assert_eq!(symbols(-1), [vec!["C"], vec!["Am", "F"]]);
+    }
+
+    #[test]
+    fn a_crowded_bar_shrinks_its_chords_to_fit_their_room() {
+        // A 2/4 bar of 140 px with six long slash chords, each of 9 characters
+        // (2.16 em of text at full size). The staff shrinks its em to fit
+        // the bar, so the room per chord is a few em: the chords shrink
+        // until each fits before the next, above the minimum.
+        let score = parse_score("2/4 q q").unwrap();
+        let progression = ChordProgression::parse(&["C#m7b5/G#"; 6].join(" ")).unwrap();
+        let narrow = StaffOpts {
+            rect: Rect::from_min_size(Pos2::ZERO, vec2(140.0, 200.0)),
+            ..opts(Some(progression))
+        };
+        let staff = build_staff_layout(&score, &narrow);
+        let chords = &staff.placed(0).unwrap().chords;
+        // The text's size is 0.4 em of the staff's (possibly shrunk) em.
+        let base = 20.0 * staff.scale * TEXT_SIZE_EM;
+        let size = chords[0].size;
+        assert!(size < base && size > base * MIN_CHORD_SCALE, "{size} of {base}");
+        assert!(chords.iter().all(|c| c.size == size));
+        for pair in chords.windows(2) {
+            let need = (pair[0].symbol.chars().count() as f32 * 0.7 + 0.5) * size;
+            assert!(pair[0].x + need <= pair[1].x + 1e-3, "{chords:?}");
+        }
+    }
+
+    #[test]
+    fn a_bar_too_crowded_even_at_the_minimum_keeps_the_minimum() {
+        // Eight of them in the same bar: 17.5 px each, less than the room
+        // they need at the minimum, so they keep the minimum and overlap.
+        let score = parse_score("2/4 q q").unwrap();
+        let progression = ChordProgression::parse(&["C#m7b5/G#"; 8].join(" ")).unwrap();
+        let narrow = StaffOpts {
+            rect: Rect::from_min_size(Pos2::ZERO, vec2(140.0, 200.0)),
+            ..opts(Some(progression))
+        };
+        let staff = build_staff_layout(&score, &narrow);
+        let chords = &staff.placed(0).unwrap().chords;
+        let base = 20.0 * staff.scale * TEXT_SIZE_EM;
+        assert!(chords.iter().all(|c| (c.size - base * MIN_CHORD_SCALE).abs() < 1e-3));
     }
 }

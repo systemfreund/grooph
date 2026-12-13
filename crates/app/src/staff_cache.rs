@@ -103,6 +103,8 @@ mod tests {
             time_signature_first: false,
             room_below_em: ROOM_BELOW_EM,
             text_rows: Default::default(),
+            chords: None,
+            chords_from: 0,
             bar_rests: false,
             veil_hidden_rests: false,
         }

@@ -262,8 +262,9 @@ test("the link keys are the parser's", () => {
   const parse = source.slice(source.indexOf("fn parse_query_with_default_version"), source.indexOf("let swing = match"));
   const keys = [...parse.matchAll(/^\s*"(\w+)" =>/gm)].map((m) => m[1]);
   // `hiderests` and `p` (the score tab) go with `r` only: a link with them is
-  // a rhythm already, which the tool does not open.
-  assert.deepEqual([...METRONOME_KEYS, ...GENERATOR_KEYS, "v", "r", "hiderests", "p"].sort(), keys.sort());
+  // a rhythm already, which the tool does not open. `chords` is the app's
+  // progression; the tool does not write it.
+  assert.deepEqual([...METRONOME_KEYS, ...GENERATOR_KEYS, "v", "r", "hiderests", "p", "chords"].sort(), keys.sort());
 });
 
 test("a link that is no metronome is an error", async () => {

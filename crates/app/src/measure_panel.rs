@@ -21,7 +21,8 @@ use grooph_layout::staff_layout::{
 use grooph_measure::grid::DEFAULT_GRID;
 use grooph_measure::tempo::ScoreTiming;
 use grooph_measure::{
-    Cursor, Instrument, Measure, MeasureIdx, Score, StaffKind, TimeSignature, VoiceIdx,
+    ChordProgression, Cursor, Instrument, Measure, MeasureIdx, Score, StaffKind, TimeSignature,
+    VoiceIdx,
 };
 use grooph_render::staff::{PlaybackMarks, RenderContext, draw_staff};
 use std::rc::Rc;
@@ -85,6 +86,9 @@ impl Grooph {
             room_below_em: ROOM_BELOW_EM,
             // The count labels and the stickings, each on its side.
             text_rows: self.text_rows(),
+            // The chord progression of the link, drawn above the bars.
+            chords: self.chords.clone(),
+            chords_from: self.playback_ctl.playback.chords_from,
             // In the metronome every click is its own to tap. The editor
             // shows the whole rest too: its beats keep their places for the
             // cursor and the taps.
@@ -231,6 +235,19 @@ impl Grooph {
         // reaches a swung note exactly when it sounds.
         let playing =
             playback_tick_to_draw.map(|global| timing.to_local(timing.written_global_tick(global)));
+        // The chords follow the bar that plays, not the score's first pass.
+        // Both the bar and the measure come from the audio's own position:
+        // the drawn cursor trails it by the output latency.
+        let audio = match self.playback_ctl.transport_state {
+            TransportState::Playing => self.playback_ctl.audio.as_mut().and_then(|audio| {
+                let bar = audio.bar_state()?.bar;
+                let (raw_tick, _) = audio.playback_position()?;
+                Some((bar, raw_tick))
+            }),
+            TransportState::Stopped => None,
+        };
+        self.playback_ctl.playback.chords_from =
+            audio_chords_from(self.chords.as_ref(), &timing, audio);
         let now = ui.input(|i| i.time);
         self.update_guide_anchor(playing, now);
         PanelFrame { timing, playing, guide: self.active_guide(), now }
@@ -824,6 +841,40 @@ struct StaffView<'a> {
 /// shrinks toward the legibility floor to fit it and is laid out again:
 /// nothing above or below the staff (accents, count labels) is then cut off
 /// on a short, wide panel.
+/// The chord progression's bar that the score's first measure plays, when
+/// the audio plays bar `bar` (counted across the loops, from 0) in measure
+/// `measure` of the score: measure `i` then plays bar `bar - measure + i`.
+/// 0 while nothing plays, or the cursor's measure is unknown.
+/// [`chords_from`] of the audio's state: `audio` is the bar it renders and
+/// its raw position in the loop, both on the audio clock. The measure is the
+/// one that position is in, so the offset is right at a barline too, where
+/// the drawn cursor still lags the audio by the output latency.
+pub(crate) fn audio_chords_from(
+    chords: Option<&ChordProgression>,
+    timing: &ScoreTiming,
+    audio: Option<(u64, f64)>,
+) -> isize {
+    let (bar, measure) = match audio {
+        Some((bar, raw_tick)) => (Some(bar), Some(timing.to_local(raw_tick).0)),
+        None => (None, None),
+    };
+    chords_from(chords, bar, measure)
+}
+
+/// Without a progression the offset is always 0: the staff's options (and
+/// its layout, kept while nothing on it changes) then stay the same from bar
+/// to bar.
+pub(crate) fn chords_from(
+    chords: Option<&ChordProgression>,
+    bar: Option<u64>,
+    measure: Option<usize>,
+) -> isize {
+    match (chords, bar, measure) {
+        (Some(_), Some(bar), Some(measure)) => bar as isize - measure as isize,
+        _ => 0,
+    }
+}
+
 fn fit_to_height(score: &Score, opts: StaffOpts, height: f32) -> (StaffOpts, Rc<StaffLayout>) {
     let staff = crate::staff_cache::staff_layout(score, &opts);
     let row_height = staff.room.height() * opts.em;
@@ -1533,6 +1584,8 @@ mod tests {
             time_signature_first: false,
             room_below_em: ROOM_BELOW_EM,
             text_rows: Default::default(),
+            chords: None,
+            chords_from: 0,
             bar_rests: false,
             veil_hidden_rests: false,
         };
@@ -1736,6 +1789,8 @@ mod tests {
             time_signature_first: false,
             room_below_em: ROOM_BELOW_EM,
             text_rows: Default::default(),
+            chords: None,
+            chords_from: 0,
             bar_rests: false,
             veil_hidden_rests: false,
         }
@@ -1757,6 +1812,49 @@ mod tests {
 
     fn wide() -> Rect {
         Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 1.0e4))
+    }
+
+    #[test]
+    fn the_chords_of_the_first_measure_are_the_bar_played_less_the_cursors_measure() {
+        let progression = ChordProgression::parse("Am|F|C|G").unwrap();
+        let some = Some(&progression);
+        // Bar 9 of a 4-measure score is measure 1 of its third pass.
+        assert_eq!(chords_from(some, Some(9), Some(1)), 8);
+        // Playing measure 0 of the first pass: the progression's first bar.
+        assert_eq!(chords_from(some, Some(0), Some(0)), 0);
+        // A loop range played from its second measure: the score's first
+        // measure is one bar before the first one played.
+        assert_eq!(chords_from(some, Some(0), Some(1)), -1);
+        assert_eq!(chords_from(some, None, Some(1)), 0);
+        assert_eq!(chords_from(some, Some(3), None), 0);
+    }
+
+    #[test]
+    fn the_offset_takes_the_measure_from_the_audio_position() {
+        // Two measures; the audio is in the second one's first half.
+        let score = grooph_measure::notation::parse_score("4/4 q q q q | 4/4 q q q q").unwrap();
+        let timing = ScoreTiming::from_score(&score, 120);
+        let total = timing.total_loop_ticks() as f64;
+        let progression = ChordProgression::parse("Am|F|C|G").unwrap();
+        let some = Some(&progression);
+        // Bar 5 of the progression plays in measure 1 (its second pass
+        // started at bar 4): the score's first measure plays bar 4.
+        assert_eq!(audio_chords_from(some, &timing, Some((5, total * 0.25 + total * 0.5))), 4);
+        // At the start of the score, bar 4 plays measure 0.
+        assert_eq!(audio_chords_from(some, &timing, Some((4, 0.0))), 4);
+        assert_eq!(audio_chords_from(some, &timing, None), 0);
+        assert_eq!(audio_chords_from(None, &timing, Some((5, 0.0))), 0);
+    }
+
+    #[test]
+    fn without_chords_the_offset_stays_zero_from_bar_to_bar() {
+        // The staff's options then do not change while the bars play, so
+        // its layout is kept (see `staff_cache`).
+        for bar in 0..12 {
+            for measure in 0..4 {
+                assert_eq!(chords_from(None, Some(bar), Some(measure)), 0);
+            }
+        }
     }
 
     #[test]

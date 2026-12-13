@@ -31,6 +31,8 @@ pub struct TextRows {
 pub enum TextRowKind {
     Sticking,
     Count,
+    /// The chord symbols of the bar, above it ([`crate::chords`]).
+    Chord,
 }
 
 /// A row of text placed in a measure.
@@ -93,6 +95,7 @@ pub fn sticking_lines(measure: &Measure) -> usize {
 pub(crate) fn place(
     rows: TextRows,
     sticking_lines: usize,
+    chords: bool,
     ink: Option<Rect>,
     line_y: f32,
     em: f32,
@@ -105,6 +108,8 @@ pub(crate) fn place(
     let wanted = [
         (TextRowKind::Sticking, rows.sticking, sticking_lines),
         (TextRowKind::Count, rows.count, 1),
+        // Outermost above the bar: the chords are a row of their own.
+        (TextRowKind::Chord, chords.then_some(Side::Above), 1),
     ];
     let mut placed = Vec::new();
     for (kind, side, lines) in wanted {

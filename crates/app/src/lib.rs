@@ -33,6 +33,8 @@ mod settings;
 mod settings_panel;
 mod share;
 mod shell;
+mod songbook;
+mod songs_panel;
 mod staff_cache;
 mod state;
 mod style;
@@ -52,7 +54,8 @@ pub use host::Host;
 use grooph_layout::staff::Staff;
 use grooph_measure::duration::{Duration, NoteValue, TupletSpec, q};
 use grooph_measure::{
-    BarRange, BeatIdx, Cursor, Instrument, Measure, Score, TimeSignature, VoiceBar,
+    BarRange, BeatIdx, ChordProgression, Cursor, Instrument, Measure, Score, TimeSignature,
+    VoiceBar,
 };
 
 use crate::accuracy::AccuracyState;
@@ -129,6 +132,9 @@ pub struct Grooph {
     pub(crate) editor: EditorState,
     pub(crate) playback_ctl: PlaybackController,
     pub(crate) ui: UiShell,
+    /// The chord progression of the last link opened, shared again with
+    /// the share link. Not saved yet, and nothing edits or plays it yet.
+    pub(crate) chords: Option<ChordProgression>,
 }
 
 pub(crate) const PERSISTED_STATE_VERSION: u8 = 6;
@@ -585,6 +591,7 @@ impl Grooph {
             },
             ramp: self.played_ramp(),
             click: self.played_click_bars(),
+            chords: self.chords.clone(),
             // The metronome plays its click bar and counter rhythm alone.
             played: if self.metronome_mode() {
                 Played::Clicks
@@ -1087,6 +1094,8 @@ impl Grooph {
         if let Some(bar) = link.click {
             self.set_meter_click_bar(bar);
         }
+        // The link's progression replaces the one held, none if it has none.
+        self.chords = link.chords;
     }
 
     /// Whether `link`'s rhythm opens on the practice page: one of the one
@@ -1550,6 +1559,7 @@ impl Grooph {
                 host: None,
                 embed: embed.map(|params| Embed::new(&cc.egui_ctx, params)),
             },
+            chords: None,
         };
         // The page the More screen was opened from, then the saved tab;
         // Practice for the score tab while it is hidden.
@@ -2131,6 +2141,21 @@ mod tests {
         });
         assert!(app.ui.dialogs.pending_load.is_some());
         assert!(app.metronome_mode());
+    }
+
+    #[test]
+    fn a_link_holds_its_chord_progression_for_the_share_link() {
+        use super::Grooph;
+
+        let cc = crate::test_support::creation_context(eframe::egui::Context::default());
+        let mut app = Grooph::new(&cc);
+        let link = grooph_link::parse_query("v=2&bpm=120&ts=4/4&chords=Am|F|C|G").unwrap().unwrap();
+        app.open_link(link);
+        assert_eq!(app.chords.as_ref().map(|c| c.len()), Some(4));
+        assert_eq!(app.shared_link().to_url("/").unwrap(), "/?v=2&bpm=120&ts=4/4&chords=Am|F|C|G");
+        // A link without chords has none: the progression is the link's.
+        app.open_link(grooph_link::parse_query("v=2&bpm=100&ts=4/4").unwrap().unwrap());
+        assert!(app.chords.is_none());
     }
 
     #[test]

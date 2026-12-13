@@ -13,6 +13,7 @@ use crate::output::Output;
 use crate::tick_source::{CountInPlan, TickSource};
 use crate::trainer::GapDecider;
 use crate::voices::VoiceMixer;
+use grooph_measure::chord::ChordProgression;
 use grooph_measure::click::ClickBars;
 use grooph_measure::generator::Subdivision;
 use grooph_measure::grid::DEFAULT_GRID;
@@ -268,6 +269,9 @@ pub struct PlaybackOptions {
     /// [`Played::Score`] reads it; [`Played::Clicks`] takes its clicks from
     /// the score itself.
     pub click: ClickBars,
+    /// The chords sounding under the score: each bar's chords split it
+    /// evenly, and the progression loops over its bars on its own. None: no chords.
+    pub chords: Option<ChordProgression>,
     /// What the played score is.
     pub played: Played,
     /// The bars that play and loop (the loop range); `None` plays and loops
@@ -592,6 +596,10 @@ impl Audio {
             }
             Played::Rhythm => Schedule::build(score, &timing, options.ghost_notes, None),
             Played::Clicks => Schedule::clicks(score, &timing),
+        };
+        let schedule = match &options.chords {
+            Some(chords) => schedule.with_chords(chords.clone()),
+            None => schedule,
         };
         let count_in =
             if options.count_in { count_in_plan(score, options.range).map(Arc::new) } else { None };
@@ -1018,7 +1026,17 @@ impl Iterator for MetronomeSource {
                 }
                 #[cfg(test)]
                 self.heard.push((bar.map(|b| b.bar), sound));
-                self.voices.trigger(sound.patch(&self.local_params.audio_settings));
+                let patch = match sound {
+                    SoundType::Chord { bar, slot } => {
+                        let Some(chord) = self.local_params.plan.schedule.chord_at(bar, slot)
+                        else {
+                            continue;
+                        };
+                        sounds::chord_patch(&chord)
+                    }
+                    _ => sound.patch(&self.local_params.audio_settings),
+                };
+                self.voices.trigger(patch);
             }
         }
 

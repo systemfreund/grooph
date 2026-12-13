@@ -1,5 +1,6 @@
 mod bar_range;
 mod beat;
+pub mod chord;
 mod cleanup;
 pub mod click;
 pub mod counter;
@@ -34,6 +35,7 @@ use BeatKind::Note;
 use BeatKind::Rest;
 pub use bar_range::BarRange;
 pub use beat::{Beat, BeatKind, NoHand};
+pub use chord::{Chord, ChordError, ChordProgression, ChordQuality};
 use duration::{Duration, TupletSpec};
 use editing::Modification;
 use either::Either;
