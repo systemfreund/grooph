@@ -204,19 +204,20 @@ fn source_row(app: &mut Grooph, ui: &mut Ui) {
 fn read_dropped(file: Arc<dyn egui::DroppedFile + Send + Sync>, ctx: &Context) {
     let name =
         file.path().file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let ticket = pending::begin();
     #[cfg(target_arch = "wasm32")]
     {
         let ctx = ctx.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let text = file.bytes_async().await.and_then(utf8);
-            pending::put(name, text);
+            pending::put(ticket, name, text);
             ctx.request_repaint();
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = ctx;
-        pending::put(name, file.bytes().and_then(utf8));
+        pending::put(ticket, name, file.bytes().and_then(utf8));
     }
 }
 
@@ -224,19 +225,35 @@ fn utf8(bytes: Vec<u8>) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "not a text file".to_owned())
 }
 
-/// Text read in the background (web): `(source, text or error)`.
+/// Text read in the background (web): `(source, text or error)`. Only the
+/// newest load counts: a load that starts drops an older result not yet
+/// taken, and an older load's result that arrives later is ignored, so the
+/// last choice stays on the list.
 mod pending {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     type Loaded = (String, Result<String, String>);
 
     thread_local! {
         static LOADED: RefCell<Option<Loaded>> = const { RefCell::new(None) };
+        static NEWEST: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Starts a load; its result is [`put`] with the returned ticket.
+    pub(super) fn begin() -> u64 {
+        LOADED.with(|slot| slot.borrow_mut().take());
+        NEWEST.with(|newest| {
+            let ticket = newest.get() + 1;
+            newest.set(ticket);
+            ticket
+        })
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    pub(super) fn put(source: String, text: Result<String, String>) {
-        LOADED.with(|slot| *slot.borrow_mut() = Some((source, text)));
+    pub(super) fn put(ticket: u64, source: String, text: Result<String, String>) {
+        if NEWEST.with(Cell::get) == ticket {
+            LOADED.with(|slot| *slot.borrow_mut() = Some((source, text)));
+        }
     }
 
     pub(super) fn take() -> Option<Loaded> {
@@ -265,13 +282,14 @@ mod web {
         let on_change = Closure::once(move |_: web_sys::Event| {
             let Some(file) = picked.files().and_then(|files| files.get(0)) else { return };
             let name = file.name();
+            let ticket = pending::begin();
             let ctx = ctx.clone();
             spawn_local(async move {
                 let text = match JsFuture::from(file.text()).await {
                     Ok(value) => value.as_string().ok_or_else(|| "not text".to_owned()),
                     Err(_) => Err("cannot be read".to_owned()),
                 };
-                pending::put(name, text);
+                pending::put(ticket, name, text);
                 ctx.request_repaint();
             });
         });
@@ -283,6 +301,7 @@ mod web {
     /// Fetches the songbook at `url` now (the user asked for it).
     pub(super) fn fetch(url: String, ctx: Context) {
         let Some(window) = web_sys::window() else { return };
+        let ticket = pending::begin();
         spawn_local(async move {
             let text = async {
                 let response = JsFuture::from(window.fetch_with_str(&url))
@@ -298,7 +317,7 @@ mod web {
                 body.as_string().ok_or_else(|| "not text".to_owned())
             }
             .await;
-            pending::put(url, text);
+            pending::put(ticket, url, text);
             ctx.request_repaint();
         });
     }
@@ -318,6 +337,25 @@ mod tests {
         { "Title": "Broken", "Composer": "Anon", "TimeSignature": "4/4", "Rhythm": "Ballad",
           "Sections": [ { "Label": "A", "MainSegment": { "Chords": "Xq|C" } } ] }
     ]"#;
+
+    #[test]
+    fn a_load_that_started_later_wins_over_an_earlier_one_that_ends_later() {
+        // A URL load starts, then a file is picked; the URL's text arrives last.
+        let url = pending::begin();
+        let file = pending::begin();
+        pending::put(file, "local.json".to_owned(), Ok("[]".to_owned()));
+        pending::put(url, "https://example.org/songs.json".to_owned(), Ok("[]".to_owned()));
+        let (source, _) = pending::take().unwrap();
+        assert_eq!(source, "local.json");
+    }
+
+    #[test]
+    fn a_load_that_started_after_a_result_arrived_drops_that_result() {
+        let first = pending::begin();
+        pending::put(first, "a.json".to_owned(), Ok("[]".to_owned()));
+        let _second = pending::begin();
+        assert!(pending::take().is_none());
+    }
 
     #[test]
     fn a_loaded_songbook_lists_its_imported_songs_and_counts_the_rest() {
