@@ -21,6 +21,7 @@
 
 mod basis;
 pub mod beam_plan;
+pub mod chords;
 pub mod glyphs;
 pub mod pixel_layout;
 pub mod render_plan;
