@@ -7,7 +7,7 @@
 //! chord spellings are the import's, and the model only takes the progression
 //! that [`ChordProgression::parse`] reads from the mapped symbols.
 
-use grooph_measure::{ChordProgression, TimeSignature};
+use grooph_measure::{Chord, ChordProgression, TimeSignature};
 use serde_json::Value;
 
 /// A song that imported: what the list shows and what the metronome plays.
@@ -142,8 +142,12 @@ fn bar_symbols(chords: &str, notes: &mut Notes) -> Result<Vec<String>, String> {
                     continue;
                 }
                 // A parenthesised quality (`Cm(maj7)`) is part of the chord;
-                // any other brackets hold alternates.
-                if let Ok(symbol) = chord_symbol(slot) {
+                // any other brackets hold alternates. The whole slot counts
+                // only if grooph reads it: an alternate in a slash bass
+                // (`C/E(G7)`) is not part of the bass note.
+                if let Ok(symbol) = chord_symbol(slot)
+                    && Chord::parse(&symbol).is_ok()
+                {
                     symbols.push(symbol);
                     continue;
                 }
@@ -343,6 +347,21 @@ mod tests {
     fn a_comma_inside_an_alternate_does_not_split_the_bar() {
         let song = one(&BASIC.replace("F7|Bb7|F7|C7", "Dmaj7(Em7b5,A7)|Bb7")).unwrap();
         assert_eq!(song.progression.to_string(), "Dmaj7|A#7");
+    }
+
+    #[test]
+    fn a_slash_chord_with_an_alternate_in_its_bass_drops_the_alternate() {
+        let song = one(&BASIC.replace("F7|Bb7|F7|C7", "C/E(G7)|Bb7")).unwrap();
+        assert_eq!(song.progression.to_string(), "C/E|A#7");
+        assert!(song.notes.iter().any(|n| n.contains("alternate")));
+    }
+
+    #[test]
+    fn the_bracket_cases_of_one_song_import_together() {
+        // A quality in brackets, a comma inside an alternate, and a slash
+        // chord with an alternate in its bass, in one song.
+        let song = one(&BASIC.replace("F7|Bb7|F7|C7", "Cm(maj7)|Dmaj7(Em7b5,A7)|C/E(G7)")).unwrap();
+        assert_eq!(song.progression.to_string(), "Cmmaj7|Dmaj7|C/E");
     }
 
     #[test]
