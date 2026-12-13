@@ -159,8 +159,16 @@ impl ChordQuality {
         if let Some(quality) = ChordQuality::ALL.into_iter().find(|q| q.symbol() == symbol) {
             return Some(quality);
         }
+        // Other spellings: half-diminished as ø or h7; the names of the
+        // Chord Joystick app (`aug`, `m(maj7)`, `7(b9)`), which name the same notes.
         match symbol {
             "ø" | "ø7" | "h7" => Some(ChordQuality::HalfDiminished),
+            "aug" => Some(ChordQuality::Augmented),
+            "aug7" | "7(#5)" => Some(ChordQuality::Dominant7Sharp5),
+            "m(maj7)" => Some(ChordQuality::MinorMajor7),
+            "7(b9)" => Some(ChordQuality::Dominant7Flat9),
+            "7(#9)" => Some(ChordQuality::Dominant7Sharp9),
+            "7(b5)" => Some(ChordQuality::Dominant7Flat5),
             _ => None,
         }
     }
@@ -396,6 +404,24 @@ mod tests {
         assert_eq!(chord("Bø"), chord("Bm7b5"));
         assert_eq!(chord("Bø7"), chord("Bm7b5"));
         assert_eq!(chord("Bh7"), chord("Bm7b5"));
+    }
+
+    #[test]
+    fn spellings_of_chord_joystick_parse_to_the_same_chords() {
+        // Its names for the qualities we write differently: the same notes.
+        let pairs = [
+            ("Caug", "C+"),
+            ("Caug7", "C7#5"),
+            ("Cm(maj7)", "Cmmaj7"),
+            ("C7(b9)", "C7b9"),
+            ("C7(#9)", "C7#9"),
+            ("C7(#5)", "C7#5"),
+            ("C7(b5)", "C7b5"),
+        ];
+        for (theirs, ours) in pairs {
+            assert_eq!(chord(theirs), chord(ours), "{theirs}");
+            assert_eq!(chord(theirs).pitch_classes(), chord(ours).pitch_classes(), "{theirs}");
+        }
     }
 
     #[test]
