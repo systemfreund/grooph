@@ -269,11 +269,28 @@ spread across callers.
    beat, played the usual way, in the voice where it already is there, else
    where it is elsewhere in the measure, else voice 0 of a measure of one
    voice that holds notes, else the voice the score's `Voicing` writes it in
-   (`Measure::voice_for`), onto the beat sounding then
-   (`Score::cursor_in_voice`; a kit measure without that voice gets it,
-   `Measure::fill_voices`). A tap on a head there plays it with the
+   (`Measure::voice_for`; a kit measure without that voice gets it,
+   `Measure::fill_voices`), at the cursor's time: where a beat of that
+   voice starts then, on it; else `Measure::start_note` (`strike.rs`)
+   splits the rest or note sounding then, the note keeping its heads, marks
+   and sticking, and the new note starts at that time. The span from the
+   start of what was split to the end of the cursor's beat is written by
+   Clean up's rules (no ties, rests merged per beat), the rest of the voice
+   keeps its spelling; a time inside a tuplet of the cursor's voice gets
+   that tuplet over the same span, its slots rests but the new note's,
+   merged as Clean up does. Where nothing fits (triplets against
+   sixteenths, another tuplet there) the bar stays and a notice says so.
+   The tap, a voice the bar gets and the split are one undo step, and the
+   cursor goes onto the new note. A tap on a head starting there plays it with the
    instrument's next technique (`Instrument::techniques`), after the last it
-   takes it away; a long press (a right click, `Grooph::hold_instrument`)
+   takes it away. A note made a rest so, or by the key H, leaves its beat
+   written again as Clean up writes it (`VoiceBar::tidy_beat_of`: the note
+   before it lasts to the next one again, a tuplet of rests is a rest), and
+   the cursor keeps its time: in its voice where a beat starts then, else
+   in the lowest numbered other voice where one does, else on what sounds
+   then. Only heads starting at the cursor's time are at the cursor
+   (`heads_at_cursor`: the lit cells, the technique stepped, where marks go,
+   the long press), not notes that started earlier and still sound; a long press (a right click, `Grooph::hold_instrument`)
    moves the instrument's note at the cursor to the other voice
    (`switch_voice(true)`, without falling back to another head; without
    its head on the beat it only picks the instrument). The row is always the nine cells
@@ -281,8 +298,8 @@ spread across callers.
    as on the staff, with the technique's sign (`paint_instrument`), faded
    where there is none, its short name in bold (drawn twice, a pixel apart:
    egui's font has no bold face) and a dot per technique, the one played
-   lit. The cell shows as picked while the head is on the beat
-   (`heads_at_cursor`). The instrument tapped, or of a head tapped on the
+   lit. The cell shows as picked while the head starts at the cursor's
+   time (`heads_at_cursor`). The instrument tapped, or of a head tapped on the
    staff, is the picked one (`EditorState::instrument`; `Grooph::edit_instrument`
    gives it, or the staff's own on the one line, `Staff::instrument_or`):
    the note values write it on a rest. Marks go to the head they mean
@@ -355,7 +372,7 @@ spread across callers.
   (`PlaybackMarks::Anchor`), not along the way.
   Bars are counted as played (`PlaybackState::bars_played`), so loops and
   endless mode keep the every-second-bar rhythm. The metronome and edit
-  tabs and calibration always use the line. Not part of presets or links.
+  tabs and calibration always use the line. Not part of links.
 - Counting overlay comes from `grooph_measure::counting`.
 - Swing (`grooph_measure::swing::Swing`, global, main menu next to BPM): 50%
   (off) to 75% (dotted), swung unit 8ths or 16ths. Notation stays straight;
@@ -364,6 +381,50 @@ spread across callers.
   `written_global_tick` maps the audio position back so the cursor reaches a
   swung note when it sounds. Pairs start at the downbeat, tuplet onsets and a
   trailing incomplete pair stay straight. Not stored with library patterns.
+- Loop range (`grooph_measure::BarRange`, #384): the bars `a..=b` of Practice's
+  or the score tab's document that play and loop; without one the whole score
+  does. Measure indices and global ticks stay the score's, and so does the
+  schedule; `PlaybackOptions::range` carries the range and `ScoreTiming::with_loop`
+  makes it the timing's loop: `total_loop_ticks`/`total_loop_seconds` are the
+  range's, `loop_start_tick`/`loop_end_tick` its ends, `seconds_to_global_tick`
+  counts from `a`'s downbeat and goes round the range (`wrap_tick`), and
+  `score_ticks` is the whole score's. `TickSource::restart` starts at `a` (the
+  count-in in `a`'s meter and tempo, `count_in_plan`); at every barline the
+  next bar is the one after (bar 1 after the last) if it is in the range, else
+  `a` (`BarRange::next_bar`), so a range changed while playing takes over at
+  the next barline, without a pause or count-in, playing on into it where it
+  can. A plan with only a new range leaves the cursor alone. `bars()` counts
+  the bars played, so the gap click counts them in the range and a ramp in
+  loops steps once per pass (`TickSource::loop_len`, the range's bars, a new
+  range's from the barline it takes over at). The app does the same
+  with its cursor (`playback_clock::advance_tick`, `next_bar_tick`) and keeps
+  the range still played until then (`loop_range::LoopPlayback::held`) for its
+  timing (`Grooph::played_range`; the audio gets the document's,
+  `audio_range`); when the cursor crosses the barline it reports
+  `ScoreChange::Range` (`cross_barline`); a tempo change keeps the old range
+  until then. The output latency takes the position heard back over a
+  barline into the bar the cursor is still in (`playback_clock::heard_tick`),
+  and the count-in ends once `a`'s downbeat is heard: timed from when the
+  engine left it (`CountInState::Heard`), as a loop may be shorter than the
+  latency. The app's ramp reads the loop length from the engine
+  (`BarState::loop_len`). None in the metronome, a
+  calibration, endless mode or the embedded view.
+- The loop button (🔁, `Grooph::toggle_loop`) sits between play and share in
+  both transport rows and next to play in the editor's bar, filled in the
+  accent colour while a range is set; it switches the range off, and on again
+  with the one last switched off (`RhythmDoc::parked_range`, moved by edits
+  with its bars, saved as `parked_range`, forgotten by another score and
+  endless mode), else with all bars. On the staff
+  (`loop_range::loop_flags`, after the marks, before `staff_input`) a flag in
+  the accent colour stands on the barline before `a` and after `b`, drawn over
+  the space above the row; its grab area (`grab_rect`, 44 pt) over the top of
+  its barline drags it (`StaffView::loop_drag`), snapping to the nearest
+  barline of the row under the finger (`nearest_bar`), one bar before the other
+  flag at most; letting go sets the range (`set_loop_range`). A press there
+  never reaches `staff_input`, and the bar menu's chip moves clear of a flag.
+  Bars outside the range get the gap click's veil without 🔇
+  (`draw_outside_bar`), never the gap click's own, in the view and the editor
+  (still editable); the ghost bar stays as it is.
 
 ## Text notation and shareable links
 
@@ -556,7 +617,8 @@ grooph's metronome runs inside AI chats as an
   changing a setting regenerates Practice's rhythm (undoable; never the
   score tab's score, see "Rhythm documents"), 🎲 rolls a new rhythm
   with the same settings. Space and the grouping picker live in the Level
-  picker, presets (load, save, update, rename, delete) in the Preset picker.
+  picker. There are no presets of the generator settings (they were
+  removed); stored ones are dropped on restore, see "Saved state".
 - App glue: `crates/app/src/generator.rs`. Endless mode (Bars: Endless; on the practice page, not in its editor)
   starts with 2 fresh bars on every play (no 🎲 then) and never loops: once the cursor reaches the last measure
   a new one is added below it, and the first measure is removed once its row
@@ -589,20 +651,11 @@ grooph's metronome runs inside AI chats as an
   8th or 16th grid (triplets → 8ths, mixed → 16ths). Scheduled as `SoundType::Ghost`,
   volume via the mixer's "Ghost notes" slider (`AudioSettings::ghost`).
 - Count-in (`PlaybackOptions::count_in`): `TickSource` plays one bar of
-  clicks on every beat unit of the first measure (`SoundType::CountIn` on the
+  clicks on every beat unit of the first measure (of the loop range, if any) (`SoundType::CountIn` on the
   downbeat and primary beats, the quieter `CountInSoft` in between, so 7/8
   counts in all seven eighths) before the score; `Audio::playback_position` is negative meanwhile. The UI
   holds the cursor at 0 (`CountInState`) and re-anchors the accuracy session
   when the count-in ends.
-
-- Presets (`crates/app/src/presets.rs`, UI and apply/snapshot in
-  `preset_panel.rs`): `PresetSettings` = the app's `PlaybackSettings` (BPM,
-  count-in, swing, gap click, tempo ramp) and `GeneratorConfig` (generator
-  settings, endless, ghost notes) groups and both voice sounds. Built-in
-  presets are code (`builtin_presets`, addressed as `PresetId::BuiltIn(index)`),
-  never stored; user presets live in `PresetLibrary` in `PersistedState`.
-  `active_preset` is not persisted; at startup it is the first preset equal to
-  the current settings. Applying a preset regenerates the score.
 
 ## Sounds
 
@@ -665,7 +718,7 @@ grooph's metronome runs inside AI chats as an
   (built from the metronome's document, see below) keeps the bars that differ from the default,
   keyed by the whole `TimeSignature` including its grouping. The metronome
   always plays them. Practice and the score tab have one "Click" row for
-  both: its switch (`PlaybackSettings::click`) mutes the click
+  both, each its own: its switch (`PlaybackSettings::click`) mutes the click
   (`Played::Rhythm`, no click bars; the count-in still clicks), its picker
   chooses "Standard", every meter's default bar (the default), or
   "Metronome", the edited bars (`PlaybackSettings::metronome_click`, see
@@ -685,15 +738,40 @@ grooph's metronome runs inside AI chats as an
 
 - `grooph_audio::{GapClick, TempoRamp}` (`crates/audio/src/trainer.rs`), carried in
   `PlaybackOptions`. Both depend only on the bar count since the score started
-  (`TickSource::bars`, across loops), so nothing rebuilds the schedule.
-- Gap click: the audio thread decides per bar (`GapDecider`, random mode seeded via
+  (`TickSource::bars`, across loops; with a loop range the bars played in it,
+  a loop being one pass of it), so nothing rebuilds the schedule.
+- Both are part of each page's `PlaybackSettings`: the metronome, Practice and
+  the score tab each have their own (`settings::TabPlayback`, read through
+  `Grooph::tab_playback`, the page shown or behind More), with tempo, count-in,
+  swing and click, so a practice setting on one page stays there. Count
+  labels, guide, timing feedback, sticking and the mixer are shared.
+- Gap click ("Silent bars"): the audio thread decides per bar (`GapDecider`, random mode seeded via
   `Audio::set_seed`) and filters triggers (`SoundType::muted_by`). The count-in is
-  never muted. `Audio::bar_state` publishes bar + muted flag; the measure panel
-  dims the muted bar.
-- Tempo ramp: `TempoRamp::bpm_for_bar` from the BPM setting; the audio thread
+  never muted. `GapMute` says what an off bar silences: `Metronome` every click
+  ("All clicks"), `Everything` clicks and notes, `ClickBar` the click bar's
+  clicks alone and `Counter` the counter rhythm's alone ("Click bar",
+  "Polyrhythm"). Practice and the score tab offer the first two, the metronome
+  with a counter rhythm all clicks and the two layers, without one no choice
+  (`Grooph::offered_mutes_of`); a value the page does not offer plays as all
+  clicks there and stays saved (`played_mute`, which `playback_options`
+  sends). The row's value names a layer first ("Polyrhythm · 4 on · 4 off",
+  `silent_bars_label`). `Audio::bar_state` publishes bar + muted flag
+  (`PlaybackState::bar_muted`, with the mute played in `bar_mute`). A bar
+  silent as a whole has a veil and 🔇 on the staff; a bar silencing one layer
+  draws that voice with faded ink (`RenderContext::faded`) and no veil
+  (`measure_panel::StaffSilence`). The ring dims the silent layer's ring
+  (`RingSilence`). A bar silent as a whole shows no playback position (no
+  line, no lit note, no hand on the ring); while one layer sounds, the
+  position and the hand go on. The
+  flash follows the click bar (`PlaybackState::flash_shown`), and timing
+  feedback counts any silent bar as silent. Silent bars are not in links and
+  not undoable.
+- Tempo ramp: `TempoRamp::bpm_for_bar` from the page's BPM setting; the audio thread
   scales ticks per sample, the UI (`metronome_trainer.rs`) uses the same tempo in
   `score_timing()` via `PlaybackState::ramp_bpm` and re-anchors the accuracy
-  session on every change.
+  session on every change. Each page's options sheet has a "Tempo ramp" row
+  next to "Silent bars" (`Picker::TempoRamp`); "Keep the reached tempo" sets
+  the tempo of the page that played (`stop_transport`).
 
 - Metronome tab (`crates/app/src/metronome_view.rs`): its own meter
   (persisted, picked in the tab's bar), separate from the generator's.
@@ -714,8 +792,7 @@ grooph's metronome runs inside AI chats as an
   that would change the meter or add a bar. `click_bars`/`meter_bars` read them: the audio engine
   takes the click bars when it plays a rhythm, persistence saves them as
   one `SavedMetronome`. A metronome link sets the meter and clicks
-  in place, also with the tab open; a preset, which needs a rhythm, closes
-  it with `leave_metronome`, which shows the practice page. The audio engine
+  in place, also with the tab open. The audio engine
   plays the document itself as clicks (`Played::Clicks`): its first voice
   is the click bar, its second the counter rhythm, so only clicks sound and
   hits are measured against the same score; ghost notes, endless mode and play along are off there. Below the
@@ -744,32 +821,50 @@ grooph's metronome runs inside AI chats as an
   the frame time. Each source has its own input offset (`PlayAlongSettings`).
 - While tap capture is active, staff presses (and presses on the metronome's
   ring) are hits, not edits.
+- With a loop range only its notes are listed and judged
+  (`compute_global_beat_onsets` over `timing.loop_bars()`, neighbours linked
+  round from `b` to `a`); notes outside it are never missed. The session's
+  ticks stay the score's, on a loop from `loop_start_tick` (`Lane::at_or_before`,
+  `wrap_tick`), so marks keep their keys. A new range carries the run on
+  (`AccuracyTracker::loop_changed`): the open stretch is made final with the
+  hits it has, the lanes start again at the clock's new anchor, and counts,
+  marks and extra hits stay until the run ends.
 - Where (`Grooph::accuracy_active`): with Timing feedback on, in Practice, in
   the metronome tab (its click bar and counter rhythm) and in the score tab
   (its score; not while it is edited, `Mode::Edit`), never embedded in a
   chat. The switch is in each of these tabs' options sheet.
 - One-line scores: every hit (each MIDI NoteOn of any note and channel, tap
-  and microphone hit) is matched to the nearest note of any voice, with no
-  catch window; each onset is one note.
+  and microphone hit) counts for a note of any voice, with no catch window;
+  each onset is one note. Which note is the alignment's (below).
 - Kit scores (`StaffKind::Kit`): each head (an instrument at an onset) is one
   note, and hits, misses, extra hits, the score, drift, beat positions and
   the voice and bar tallies all count heads. Only MIDI plays a kit: the drum
   map (`crates/app/src/drum_map.rs`, a table note → instrument and
   technique: General MIDI plus the e-kit notes 22, 26 and 58, on any
-  channel) gives each NoteOn its instrument. Notes the map does not list,
-  the hi-hat pedal on a score without hi-hat foot notes, taps and microphone
-  hits are ignored (a press on the staff stays a tap, the microphone stays
-  closed). The technique is read but not graded. A hit is matched only
-  against its instrument's heads within the catch window
-  (`KIT_CATCH_WINDOW_MS`, 150 ms, at most half the gap to the instrument's
+  channel) gives each NoteOn its instrument. A MIDI device can have its own
+  drum map (`CustomDrumMap`, saved in `DeviceSettings::drum_maps`), which
+  then replaces the table whole; a device without one plays by the table.
+  Maps are keyed by the port name (`drum_map::device_key`), under Linux
+  without the ALSA ` client:port` numbers at its end, which change on
+  replugging; two identical devices share one. They are learned in the drum map list
+  (`crates/app/src/drum_map_list.rs`, Play along → MIDI input → Drum map:
+  pick a row, hit the pad); while it is open, the device's NoteOns go to it
+  alone, even with playback stopped, and opening it stops and discards a
+  run. Notes the map does not list, the hi-hat pedal (by its mapped
+  instrument, not its note) on a score without hi-hat foot notes, taps and
+  microphone hits are ignored (a press on the staff stays a tap, the microphone stays
+  closed). The technique is read but not graded. A hit is aligned only
+  with its instrument's heads, within the catch window
+  (`KIT_CATCH_WINDOW_MS`, 150 ms, at most the gap to the instrument's
   neighbouring note on the hit's side); a hit with none there is extra.
   `accuracy::session::global_beat_onsets` lists one entry per head there
   (one per onset on one line), each linked to its instrument's neighbours
-  (`prev_same`, `next_same`), which give the narrowed windows and the end of
-  the miss window; marks are keyed by onset and instrument (`NoteKey`) and
-  drawn next to each head.
-- Extra hits (a second hit on a note; on a kit also a hit with no note of
-  its instrument in the catch window) are kept by the recorder as
+  (`prev_same`, `next_same`), which give the narrowed windows and the
+  clamp of the marks; marks are keyed by onset and instrument (`NoteKey`)
+  and drawn next to each head.
+- Extra hits (a hit the alignment pairs with no note; on a kit also a hit
+  with no note of its instrument in the catch window) are kept by the
+  recorder as
   `ExtraMark`s, on every page and staff: placed from the nearest note as a
   hit is from its note, and kept until the cursor passes their place in a
   later loop (after stop, until the next run or an edit). The staff draws
@@ -808,33 +903,67 @@ grooph's metronome runs inside AI chats as an
   session's clock may be a frame apart (`ScoreTiming::measure_span_at`
   gives the bar's span). Notes in a bar no frame saw are left out; those of
   the last bar seen are tallied when the run ends.
-- Misses are judged behind the clock by the largest offset of the sources in
+- Notes are judged behind the clock by the largest offset of the sources in
   use plus a delivery margin (`miss_delay_s`, at most a quarter of the loop),
   so a hit delayed by input latency is in before its note is judged. The
   progress cursor waits after anchoring the clock (`anchored_ahead`), and a
-  hit's loop set follows the note's loop relative to that cursor.
+  hit's loop is the one nearest to that cursor.
 - Grading (`accuracy::session::HitWindows`): perfect ≤ 25 ms, good ≤ 60 ms,
   narrowed to 1/5 and 2/5 of the gap to the closest neighbouring note (as
   heard; on a kit score, of the same instrument) for fast notes.
 - Rests are no neighbours (`link_neighbours`): they are often only how a
   note's length is written, which a hit does not tell, so a note is judged
   the same as a quarter or as an eighth and an eighth rest.
-- A note's window (`accuracy::session::note_window`) reaches on each side
-  halfway to the neighbouring note of its instrument, at most the catch
-  window (`catch_window_ticks`: `KIT_CATCH_WINDOW_MS` on the kit, unbounded
-  on one line and so in the calibration). A hit counts for a note only
-  inside it, and the note is missed once it closes without a hit: the
-  windows to hit and to miss a note are one, on both staffs. On one line
-  the nearest note's window always holds a hit; the catch window decides
-  whether a hit far from every note still counts for one (a crash a bar
-  away on the kit is extra, not a second late).
-- A window can run on past the loop's end (a note late in the loop whose
-  instrument's next note comes late in the next one, e.g. after rests at the
-  bar's start); it closes in the next loop, on whichever frame gets there, and is judged
-  against the hits the loop before kept at the wrap (`hits_prev_loop`); in
-  the first loop there is none to judge.
-- Marks are clamped to halfway to their neighbours, as written
-  (`accuracy::session::neighbour_gaps`). Markers are coloured by grade.
+- Hits and notes are paired by an alignment over a short sliding stretch
+  (`accuracy/align.rs`), as score-following systems do, not each hit at
+  once to its nearest note. Per instrument (one lane on one line, one per
+  instrument on a kit, independent of each other), the notes follow each
+  other on one continuous timeline across the loop's end (occurrence `n`
+  is the lane's note `n mod len` in loop `n div len`). A note's window
+  (`Lane::window`) reaches on each side up to the neighbouring note of its
+  lane, on a kit at most the catch window (`catch_window_ticks`:
+  `KIT_CATCH_WINDOW_MS` there, unbounded on one line), and a hit is a
+  candidate for every note whose window holds it. On one line every hit thus
+  lies in some note's window; on a kit a hit with no note of its
+  instrument within 150 ms is extra at once. The recorder buffers each hit
+  with its lane (`LaneState`); the open stretch's hits and notes are paired
+  in order (no crossing pairs, `Lane::align`, a dynamic programme) to
+  minimise the sum of the pairs' costs plus `ALIGN_COST` (¾) for every
+  pair fewer: only the sum of a miss's and an extra's cost matters. A
+  pair's cost is its deviation in shares of the gap from the note to its
+  neighbour on the hit's side, so the rule works alike at every tempo: a
+  late hit on a note whose neighbour gets its own hit counts for it while
+  it is less than ¾ of the gap late.
+- A note and what it was paired with become final once the progress
+  cursor reaches the midpoint between the lane's next note and the one
+  after it, at most `LOOKAHEAD_CAP_MS` (500 ms) after the next
+  (`Lane::final_at`); the hits before its hit, and those no open note's
+  window holds any more, are then extra. Only final results are recorded
+  (`recorder::finalise`, from `update_progress`): marks, extra rings, the
+  counters, the tight tally, drift, beat positions, the voice and bar
+  tallies. A mark thus shows up to about 1.5 gaps after its note (at slow
+  tempos a gap plus 0.5 s), and nothing changes once shown. When the run
+  stops, the open stretch is aligned with the hits in and the summary
+  includes it; a note whose window is still open then and has no hit is no
+  miss. A lane runs in the order its notes sound (swing can move a note
+  past one of another voice); its first open note is kept by its written
+  onset (`NoteAt`), unique in the lane and kept when swing changes. A miss
+  is dated by when the cursor passed its note (`CursorLog`), at the tempo
+  that played then. It starts at its note at or before the
+  session's origin (the cursor at the start, or where marks were cleared):
+  a first hit a little late counts for it, but a note before the origin is
+  never missed. Re-anchoring the clock keeps the open stretch, whose notes
+  and hits keep their ticks; a hit keeps the tempo it was played at, so a
+  tempo change before its note is final does not change its deviation.
+  Before Endless drops a bar, its open notes are made final with the hits
+  in (`Until::Before`).
+- The calibration's measure stays the nearest note: `record_hit` returns
+  each hit's deviation from it at once (on a kit within the catch window),
+  whatever the alignment later makes of the hit.
+- Marks are clamped to the whole gap to their neighbours, as written
+  (`accuracy::session::neighbour_gaps`; on a kit of the instrument): a hit
+  can count for a note up to its neighbour. Markers are coloured by grade,
+  and the connector shows which note a mark belongs to.
 - A mark is drawn where the hit landed on the score's ticks round the loop
   (`measure_panel::staff_point`): an early hit on a bar's first note in the
   bar before, one on the score's first note at the end of its last bar, a
@@ -861,10 +990,25 @@ grooph's metronome runs inside AI chats as an
   (`Grooph::new_score`; `kit_palette::empty_groove` is also the score tab's
   score of a fresh state, `PersistedState::default`, while a saved score
   whose field does not read falls back to the one line's bar, which the
-  score tab shows as it is). Every library pattern opens there, on either staff; while the
-  score tab is hidden, one of the one line opens on Practice
-  (`pattern_opens_on_practice`). A score link of the one line opens on
-  Practice unless shared from the score tab (`opens_on_practice`).
+  score tab shows as it is). Every library pattern opens there
+  (`load_pattern`), on either staff, also while the score tab is hidden
+  (it then shows in the tab bar while open); nothing loads into Practice.
+  Practice saves its rhythm as a new pattern ("Save rhythm 💾" in its
+  options sheet, `request_save_practice_rhythm`; the score tab's unsaved
+  changes ask first, `PendingLoad::PracticeRhythm`): the library opens on
+  its name over Practice, and once it closes the pattern opens in the score
+  tab (`LibraryUi::open_on_close`, `open_practice_save`, run every frame),
+  unless it was deleted or another score replaced
+  the score tab's meanwhile (a pattern, a new score, a link:
+  `replace_score` drops it). Practice's document keeps its rhythm and no pattern. A score
+  link of the one line opens on Practice unless shared from the score tab
+  (`opens_on_practice`). The library keeps the score tab's tempo
+  (`PlaybackSettings` of the score tab, whichever page saves), loading sets
+  it, and "Save rhythm" stores Practice's. Only a tempo change in the score
+  tab marks its score unsaved (`ScoreChange::Tempo`). A link's tempo, swing
+  and click go to the page it opens (a tempo-only link: the page shown), and
+  a written link carries the open page's values; the embed and the MCP tool
+  report the metronome's.
   Each keeps its score, cursor and undo history (the `Doc` trait, all
   three in `EditorState::docs`); Practice's and the score tab's
   (`RhythmDoc`) also their dirty flag and pattern, the metronome's
@@ -881,9 +1025,21 @@ grooph's metronome runs inside AI chats as an
 - The metronome's document holds its click bar and counter rhythm whether
   the tab is open or not; nothing copies them back and forth.
 - The generator writes Practice's document only: `generate_new_score` shows
-  it first, so no generator action (🎲, a setting, a preset, a generator
+  it first, so no generator action (🎲, a setting, a generator
   link, endless mode) replaces the score tab's score. Endless mode and ghost
   notes run on Practice's rhythm only.
+- Each rhythm document has its own loop range (`RhythmDoc::range`; see
+  "Audio, playback, counting"). Setting, moving or switching it off
+  (`RhythmDoc::set_range`) is no undo step and nothing unsaved. The undo
+  snapshot (`EditorSnapshot::range`) keeps it with the score and how often the
+  user had changed it then (`range_changes`): undo and redo bring it back with
+  the bars it covered, unless the user changed it since, which then stays,
+  cut to the score (one switched off stays off). Duplicate bar, Delete bar and
+  the ghost bar move it with its bars (`BarRange::after_insert`/`after_remove`;
+  a copy of `b` and an appended bar lie outside, the only bar deleted clears
+  it). `replace_score` drops it (`drop_range`), so another score opens without
+  one and undo brings the old one back with it; switching endless mode on
+  deletes Practice's (`switch_endless_on`).
 - The library and the unsaved-changes checks reach the score tab's document
   as `docs.score`, from any page and without closing the metronome. A tempo
   change marks it unsaved on the score tab, and on any page when it is a
@@ -893,7 +1049,10 @@ grooph's metronome runs inside AI chats as an
   tab's as `score_doc`, Practice's as `practice_doc`, and `document` the
   page behind More. `SavedDoc::of`/`into_doc` turn a document into its
   entry and back, the same way for both. Within an entry, too, a field that
-  does not read falls back alone (`persist::repair_doc`). A version 2 state
+  does not read falls back alone (`persist::repair_doc`). The loop range is
+  saved in the entry (`range`, written only when set; one that does not fit
+  the score, or ends before it starts, reads as none), never in the library or
+  links. A version 2 state
   kept the score tab's document in flat fields and Practice's rhythm as
   `practice_score`; `persist::migrate` moves them into the entries without
   a backup. A state saved before the two documents has no Practice
@@ -921,16 +1080,16 @@ grooph's metronome runs inside AI chats as an
   switches between the two, Back closes the editor. The tab is derived from
   the document (`tab`), More from `Mode::MoreMenu`. More stays in front of
   an open metronome and leaves it playing (`advance_unseen_playback` moves
-  the playback on without a staff); saving in the library leaves it playing
-  too, and a loaded pattern opens on the score tab.
-- The library (`library_panel.rs`) has two halves, Rhythms and Presets, of
-  the same cards (`library_card`); opened from the score tab's card it
-  holds the rhythms only. Rhythms are the score tab's: a tap loads
-  one into it, Save keeps its score from any page (`docs.score`),
-  and its marks (active, unsaved) are its pattern's. A tap on a preset
-  applies it and opens the practice page (`open_preset`), ✏ renames or deletes, built-in
-  presets have no ✏. The Preset picker on the practice page shows the same
-  preset cards (`preset_cards`); a tap there applies the preset and stays.
+  the playback on without a staff); the library has no rhythm to save
+  there, and a loaded pattern opens on the score tab.
+- The library (`library_panel.rs`) holds the saved rhythms as cards
+  (`library_card`), from every page. They are the score tab's: a tap loads
+  one into it, ✏ renames or deletes it, and its marks (active, unsaved) are its pattern's. The save
+  buttons are those of the page the library was opened from
+  (`rhythm_saving`, by `EditorState::document`): from the score tab "Save"
+  and "Save as new" keep its score (`docs.score`), from Practice "Save as
+  new" saves Practice's rhythm as its "Save rhythm 💾" does, from the
+  metronome there are none.
 - Settings open in a `Modal` picker (`settings_picker`); generator changes go
   through `finish_generator_change`.
 - The staff's em is capped so one row fits the panel's height. The row's
@@ -939,7 +1098,7 @@ grooph's metronome runs inside AI chats as an
 - Windows narrower than `NARROW_MAX_WIDTH` (600 pt, `StaffView::narrow_screen`)
   get tighter staff spacing, so glyphs are bigger on phones.
 - While a tempo ramp runs, the card shows the tempo being played ("BPM now").
-- Share (right of play; not in the editors) builds a score link with tempo
+- Share (right of play, past the loop button; not in the editors) builds a score link with tempo
   and swing; on the web it opens the system share sheet
   (`platform::open_share_sheet`, Web Share API), else copies the link. In the
   Metronome tab, share (right in the bar) builds a `ts` link with tempo, swing
@@ -1054,15 +1213,18 @@ If you add new tools/shortcuts, remember:
 - App state and the frame loop: `crates/app/src/lib.rs` (`Grooph`), `state.rs` (its parts), `documents.rs`
   (the three pages' documents), `undo.rs`.
 - Saved state: `crates/app/src/lib.rs` (`PersistedState`), `persist.rs` (field-wise restore, migration, backup).
-- Settings: `crates/app/src/settings.rs`, one `serde` group per feature (`PlaybackSettings`, `GeneratorConfig`,
+  The user's presets of the generator settings, saved until they were removed (`presets`), are dropped on
+  restore without a version bump; a state with any is backed up once (`persist::take_presets`), so they are not
+  lost without a trace.
+- Settings: `crates/app/src/settings.rs`, one `serde` group per feature (`PlaybackSettings`, one per page, `GeneratorConfig`,
   `DeviceSettings`, `FeedbackSettings`, `ViewSettings`; the sounds are `grooph_audio::AudioSettings`). The same
-  struct is held at runtime, saved in `PersistedState` and, for playback and the generator, in presets, so
-  `from_app`, the restore and `preset_snapshot`/`apply_preset` copy groups. A new setting is a field in its group
+  struct is held at runtime and saved in `PersistedState`, so `from_app` and the restore copy groups. A new setting is a field in its group
   (with `#[serde(default)]` from the group, it falls back alone, see `persist::repair_field`), or a new group:
   then it gets an entry in `PersistedState` and `repair_field`. Renaming or moving a saved field bumps
   `PERSISTED_STATE_VERSION` with a step in `persist::migrate` (version 4 moved the flat fields of version 3 into
-  the groups, `SETTINGS_GROUPS`/`PRESET_GROUPS`; version 5 joined the metronome's `click_bars`, `counter_bars`,
-  `counter_names` and `metronome_meter` into `metronome`). The default tempo is `grooph_measure::tempo::DEFAULT_BPM`.
+  the groups, `SETTINGS_GROUPS`; version 5 joined the metronome's `click_bars`, `counter_bars`,
+  `counter_names` and `metronome_meter` into `metronome`; version 6 copied the shared `playback` group into
+  each page's `metronome_playback`, `practice_playback` and `score_playback`, `persist::split_playback`). The default tempo is `grooph_measure::tempo::DEFAULT_BPM`.
 - UI state: `UiShell` (`state.rs`) holds `mode`, `platform` and feature groups only (`Fonts`, `LayoutSettings`,
   `ViewSettings`, `StaffView`, `LibraryUi`, `Dialogs`, `ShellState`, the host and the embed). No new field goes
   directly into `UiShell` or `PlaybackState`: it goes into its feature's group, or a new group.

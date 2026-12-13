@@ -1,3 +1,4 @@
+mod bar_range;
 mod beat;
 pub mod chord;
 mod cleanup;
@@ -21,6 +22,7 @@ pub mod revoice;
 pub mod score;
 mod spelling;
 pub mod sticking;
+mod strike;
 pub mod swing;
 pub mod tap_tempo;
 pub mod tempo;
@@ -31,6 +33,7 @@ pub mod voicing;
 
 use BeatKind::Note;
 use BeatKind::Rest;
+pub use bar_range::BarRange;
 pub use beat::{Beat, BeatKind, NoHand};
 pub use chord::{Chord, ChordError, ChordProgression, ChordQuality};
 use duration::{Duration, TupletSpec};

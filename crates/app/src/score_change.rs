@@ -25,14 +25,18 @@ pub(crate) enum ScoreChange {
     Appended,
     /// Endless mode dropped the first bar, `ticks` long.
     DroppedFront { ticks: u64 },
-    /// The BPM setting changed, the notes did not. A saved score keeps its
-    /// tempo, so this can be an unsaved change of the score tab's score.
+    /// The BPM setting of the page shown changed, the notes did not. A
+    /// saved score keeps its tempo, so in the score tab this is an unsaved
+    /// change of its score.
     Tempo,
     /// The tempo played changed, nothing to save: a ramp's step, or the
     /// tempo of a link that brought its own rhythm.
     Timing,
     /// Another document is shown: what plays is another score.
     Switched,
+    /// The bars played go by a new loop range (see [`crate::loop_range`]):
+    /// the run goes on, from now on over the new range's notes.
+    Range,
 }
 
 /// Where a [`ScoreChange::Replaced`] score came from, which says whether it
@@ -54,6 +58,12 @@ impl Grooph {
     /// Bring accuracy, playback state, cursor and document flags in line
     /// with `change`, which the caller has just made.
     pub(crate) fn score_changed(&mut self, change: ScoreChange) {
+        // An edit, a new score or document plays the document's range at
+        // once; a range change takes it over itself, and a new tempo leaves
+        // the range still played until the next barline.
+        if !matches!(change, ScoreChange::Range | ScoreChange::Tempo | ScoreChange::Timing) {
+            self.playback_ctl.loop_play.held = None;
+        }
         match change {
             ScoreChange::Edited => {
                 self.playback_ctl.accuracy.tracker.clear_for_edit();
@@ -95,25 +105,37 @@ impl Grooph {
                 self.playback_ctl.playback.reset();
                 self.playback_ctl.accuracy.tracker.clear_for_edit();
             }
+            ScoreChange::Range => {
+                self.playback_ctl.accuracy.tracker.loop_changed();
+                self.realign_accuracy_clock();
+            }
         }
     }
 
     /// Replace the document's score with `score` from `origin`, as one
     /// undoable step.
     pub(crate) fn replace_score(&mut self, score: Score, origin: Origin) {
+        // Another score in the score tab (a pattern, a new score, a link)
+        // instead of the rhythm just saved from Practice.
+        if self.editor.document == Document::Score {
+            self.ui.library.open_on_close = None;
+        }
         let snap = self.current_snapshot();
         self.editor.doc_mut().history_mut().push(snap);
         self.editor.doc_mut().edit_score(|s| *s = score);
+        // Another score has no loop range; undo brings the old one back.
+        if let Some(doc) = self.editor.rhythm_doc_mut() {
+            doc.drop_range();
+        }
         self.score_changed(ScoreChange::Replaced(origin));
     }
 
-    /// A tempo change: a saved score keeps its tempo, so that is an unsaved
-    /// change of the score tab's score when it is shown or is a saved
-    /// pattern, whichever page the tempo was changed on.
+    /// A tempo change of the page shown: a saved score keeps its tempo, so
+    /// the score tab's tempo is an unsaved change of its score. Each page
+    /// has its own tempo, so a change on another page leaves it alone.
     fn mark_tempo_unsaved(&mut self) {
-        let doc = &mut self.editor.docs.score;
-        if self.editor.document == Document::Score || doc.active_pattern_id.is_some() {
-            doc.dirty = true;
+        if self.editor.document == Document::Score {
+            self.editor.docs.score.dirty = true;
         }
     }
 
@@ -180,8 +202,7 @@ impl Grooph {
         // On the loop as it is now: a change that shortened it can leave
         // the cursor past its end until the next frame wraps it, which the
         // session would take for a wrap, judging the loop so far as missed.
-        let tick =
-            self.playback_ctl.playback.smooth_tick.rem_euclid(timing.total_loop_ticks() as f64);
+        let tick = timing.wrap_tick(self.playback_ctl.playback.smooth_tick);
         let start_time = clock::now_seconds() - timing.global_tick_to_seconds(tick);
         self.playback_ctl.accuracy.tracker.realign_start_time(start_time, tick);
     }
@@ -225,6 +246,9 @@ mod tests {
         let timing = app.score_timing();
         let score = app.played_score().clone();
         app.playback_ctl.accuracy.tracker.record_hit(0.0, &timing, &score);
+        // Final halfway between the next two notes.
+        let quarter = timing.global_tick_to_seconds(timing.ticks_per_measure(0) as f64 / 4.0);
+        app.playback_ctl.accuracy.tracker.update_progress(1.6 * quarter, &timing, &score);
         assert!(app.playback_ctl.accuracy.tracker.mark_for_onset(0).is_some());
         app
     }
@@ -334,7 +358,7 @@ mod tests {
     }
 
     /// Fix: a new rhythm of the generator while playing (a changed setting,
-    /// a preset) plays on from the cursor, so the accuracy clock is anchored
+    /// 🎲) plays on from the cursor, so the accuracy clock is anchored
     /// there again on the new rhythm's timing.
     #[test]
     fn a_new_rhythm_while_playing_plays_on_and_anchors_the_clock_again() {
@@ -376,6 +400,8 @@ mod tests {
         let score = app.played_score().clone();
         let at = timing.global_tick_to_seconds(ticks as f64);
         app.playback_ctl.accuracy.tracker.record_hit(at, &timing, &score);
+        let quarter = timing.global_tick_to_seconds(timing.ticks_per_measure(0) as f64 / 4.0);
+        app.playback_ctl.accuracy.tracker.update_progress(at + 1.6 * quarter, &timing, &score);
         let tick = ticks as f64 + 10.0;
         play_at(&mut app, tick);
         let playback = &mut app.playback_ctl.playback;
@@ -413,7 +439,7 @@ mod tests {
     fn a_tempo_change_anchors_the_clock_and_marks_the_shown_score_unsaved() {
         let mut app = practice_app();
         play_at(&mut app, 30.0);
-        app.playback_ctl.settings.bpm += 10;
+        app.tab_playback_mut().bpm += 10;
         let before = clock::now_seconds();
         app.score_changed(ScoreChange::Tempo);
         assert_anchored_at(&app, 30.0, before);
