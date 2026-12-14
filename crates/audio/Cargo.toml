@@ -15,7 +15,9 @@ default = ["playback"]
 playback = ["rodio/playback"]
 
 [dependencies]
+grooph-clock = { workspace = true }
 grooph-measure = { workspace = true }
+grooph-midi = { workspace = true }
 log = { workspace = true }
 rodio = { workspace = true }
 serde = { workspace = true }

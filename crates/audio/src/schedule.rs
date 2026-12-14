@@ -153,6 +153,8 @@ pub(crate) struct Schedule {
     map: BTreeMap<u64, Vec<SoundType>>,
     /// The chords sounding over the score, see [`Schedule::with_chords`].
     chords: Option<ChordProgression>,
+    /// The MIDI notes of each chord of each bar, voiced when the progression is set.
+    voicings: Vec<Vec<Vec<u8>>>,
 }
 
 impl Schedule {
@@ -195,7 +197,7 @@ impl Schedule {
             }
         }
 
-        Self { map, chords: None }
+        Self { map, chords: None, voicings: Vec::new() }
     }
 
     /// A schedule of clicks only ([`Played::Clicks`](crate::Played)): each
@@ -221,15 +223,35 @@ impl Schedule {
                 map.entry(timing.to_global_tick(idx, t)).or_default().push(sound);
             }
         }
-        Self { map, chords: None }
+        Self { map, chords: None, voicings: Vec::new() }
     }
 
     /// The schedule with `chords` sounding over it: each bar's chords split
     /// the bar evenly (chord `k` of `n` starts at `k / n` of its ticks), and
     /// the progression loops over its bars whatever the score's length.
     pub(crate) fn with_chords(mut self, chords: ChordProgression) -> Self {
+        self.voicings = chords
+            .bars()
+            .iter()
+            .map(|bar| bar.iter().map(crate::sounds::voicing).collect())
+            .collect();
         self.chords = Some(chords);
         self
+    }
+
+    /// Whether the schedule has a chord progression.
+    pub(crate) fn has_chords(&self) -> bool {
+        self.chords.is_some()
+    }
+
+    /// The MIDI notes of the chord in `slot` of global bar `bar`.
+    pub(crate) fn voicing_at(&self, bar: u64, slot: u8) -> Option<&[u8]> {
+        let bars = self.voicings.len() as u64;
+        if bars == 0 {
+            return None;
+        }
+        let notes = self.voicings.get((bar % bars) as usize)?.get(usize::from(slot))?;
+        Some(notes.as_slice())
     }
 
     /// The chord in `slot` of global bar `bar`, if the schedule has chords.

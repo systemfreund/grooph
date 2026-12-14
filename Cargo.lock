@@ -1761,7 +1761,9 @@ name = "grooph-audio"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "grooph-clock",
  "grooph-measure",
+ "grooph-midi",
  "log",
  "rodio",
  "serde",
