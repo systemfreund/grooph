@@ -1,0 +1,613 @@
+//! Chord notes as MIDI out. The audio thread writes each chord's note-ons and
+//! note-offs into a [`MidiRing`], with their sample positions, and an anchor
+//! every [`ANCHOR_EVERY`] samples. A pump reads the ring, turns sample
+//! positions into times on the app clock and calls a [`TimedMidiSink`]:
+//! natively on a thread of its own, on the web from [`crate::Audio::update`]
+//! (see [`crate::Audio::pump_chord_midi`]).
+//!
+//! # Timing
+//!
+//! The pump keeps the latest anchor `(sample, t)`, `t` being the app clock
+//! when it read the anchor. A note at sample `n` after it is sent for
+//! `t + (n - sample) / rate + latency`. The output renders a block of samples
+//! in one go, so the anchors of a block are all read at about the block's
+//! render time, and `n - sample` places a note inside the block. The error
+//! is the pump's read delay (about a millisecond natively) and the latency:
+//! [`MIDI_LATENCY_S`] is the delay from a sample's render to its sound, an
+//! assumed audio buffer. Set the real one with [`crate::Audio::set_midi_latency`];
+//! the click and the chord then sound together, as the synth hears them.
+//!
+//! The audio thread never allocates or blocks here: it writes a preallocated
+//! ring of atomics. A full ring drops the record and counts it.
+
+use grooph_clock::now_seconds;
+use grooph_midi::TimedMidiSink;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+
+/// Records the ring holds; a power of two. An anchor every 1024 samples
+/// and a few notes per chord need far fewer while the pump runs.
+const CAPACITY: usize = 1024;
+
+/// Samples between anchors.
+pub(crate) const ANCHOR_EVERY: usize = 1024;
+
+/// Latency assumed from a sample's render to its sound (s): a typical
+/// audio buffer. [`crate::Audio::set_midi_latency`] replaces it.
+pub const MIDI_LATENCY_S: f64 = 0.02;
+
+const KIND_NOTE_OFF: u64 = 0;
+const KIND_NOTE_ON: u64 = 1;
+const KIND_ANCHOR: u64 = 2;
+const KIND_BITS: u32 = 2;
+const NOTE_BITS: u32 = 7;
+const SAMPLE_SHIFT: u32 = KIND_BITS + NOTE_BITS;
+
+/// Record for a note of `sample`: a note-on or note-off of `note`.
+pub(crate) fn note_record(on: bool, note: u8, sample: u64) -> u64 {
+    let kind = if on { KIND_NOTE_ON } else { KIND_NOTE_OFF };
+    kind | (u64::from(note & 0x7F) << KIND_BITS) | (sample << SAMPLE_SHIFT)
+}
+
+/// Record that sample `sample` is the anchor.
+pub(crate) fn anchor_record(sample: u64) -> u64 {
+    KIND_ANCHOR | (sample << SAMPLE_SHIFT)
+}
+
+/// `(kind, note, sample)` of a record.
+fn decode(record: u64) -> (u64, u8, u64) {
+    let kind = record & ((1 << KIND_BITS) - 1);
+    let note = ((record >> KIND_BITS) & ((1 << NOTE_BITS) - 1)) as u8;
+    (kind, note, record >> SAMPLE_SHIFT)
+}
+
+/// Single-producer, single-consumer ring of records: the audio thread writes,
+/// the pump reads. Shared by the two through an `Arc`.
+pub(crate) struct MidiRing {
+    slots: Box<[AtomicU64]>,
+    /// Next record to write (audio thread).
+    head: AtomicUsize,
+    /// Next record to read (pump).
+    tail: AtomicUsize,
+    /// Records dropped because the ring was full.
+    dropped: AtomicU64,
+    /// Sample rate of the output, set by the source that writes.
+    rate: AtomicU32,
+    /// Latency estimate in seconds, as `f64` bits.
+    latency: AtomicU64,
+    /// The pump should silence the notes it has sounded (set by the UI when
+    /// playback stops or the sink changes).
+    silence: AtomicBool,
+}
+
+impl MidiRing {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: (0..CAPACITY).map(|_| AtomicU64::new(0)).collect(),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            dropped: AtomicU64::new(0),
+            rate: AtomicU32::new(48_000),
+            latency: AtomicU64::new(MIDI_LATENCY_S.to_bits()),
+            silence: AtomicBool::new(false),
+        }
+    }
+
+    /// Write `record`; dropped, and counted, when the ring is full.
+    pub(crate) fn push(&self, record: u64) {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= CAPACITY {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.slots[head % CAPACITY].store(record, Ordering::Relaxed);
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Read the oldest record, if any.
+    fn pop(&self) -> Option<u64> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        let record = self.slots[tail % CAPACITY].load(Ordering::Relaxed);
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(record)
+    }
+
+    pub(crate) fn set_rate(&self, rate: u32) {
+        self.rate.store(rate.max(1), Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_latency(&self, seconds: f64) {
+        self.latency.store(seconds.max(0.0).to_bits(), Ordering::Relaxed);
+    }
+
+    fn latency(&self) -> f64 {
+        f64::from_bits(self.latency.load(Ordering::Relaxed))
+    }
+
+    /// Dropped records so far.
+    #[cfg(test)]
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// Turns ring records into sink calls. Only the pump reads the ring.
+pub(crate) struct ChordMidiPump {
+    ring: Arc<MidiRing>,
+    sink: Box<dyn TimedMidiSink>,
+    channel: u8,
+    velocity: u8,
+    /// The latest anchor read: its sample and the app clock when it was read.
+    anchor: Option<(u64, f64)>,
+    /// Notes this pump has sent a note-on for and no note-off yet.
+    sounding: [bool; 128],
+}
+
+impl ChordMidiPump {
+    /// A pump for `sink` on `channel`. Records written before it started
+    /// belong to an earlier output and are dropped.
+    pub(crate) fn new(
+        ring: Arc<MidiRing>,
+        sink: Box<dyn TimedMidiSink>,
+        channel: u8,
+        velocity: u8,
+    ) -> Self {
+        while ring.pop().is_some() {}
+        Self { ring, sink, channel, velocity, anchor: None, sounding: [false; 128] }
+    }
+
+    /// Send what the audio thread has written, given the app clock `now`.
+    pub(crate) fn drain(&mut self, now: f64) {
+        if self.ring.silence.swap(false, Ordering::Relaxed) {
+            self.silence(now);
+        }
+        let latency = self.ring.latency();
+        let rate = f64::from(self.ring.rate.load(Ordering::Relaxed));
+        while let Some(record) = self.ring.pop() {
+            let (kind, note, sample) = decode(record);
+            if kind == KIND_ANCHOR {
+                self.anchor = Some((sample, now));
+                continue;
+            }
+            // Notes before the first anchor have no time yet; a source
+            // always writes an anchor first.
+            let Some((anchor_sample, anchor_time)) = self.anchor else {
+                continue;
+            };
+            let at = anchor_time + (sample as f64 - anchor_sample as f64) / rate + latency;
+            let on = kind == KIND_NOTE_ON;
+            let bytes = if on {
+                [0x90 | self.channel, note, self.velocity]
+            } else {
+                [0x80 | self.channel, note, 0]
+            };
+            self.sink.send_at(at, &bytes);
+            self.sounding[usize::from(note)] = on;
+        }
+    }
+
+    /// Note-off for every note still sounding, then all notes off on the channel.
+    fn silence(&mut self, now: f64) {
+        for note in 0..128u8 {
+            if self.sounding[usize::from(note)] {
+                self.sounding[usize::from(note)] = false;
+                self.sink.send_at(now, &[0x80 | self.channel, note, 0]);
+            }
+        }
+        self.sink.all_notes_off(self.channel);
+    }
+}
+
+impl Drop for ChordMidiPump {
+    fn drop(&mut self) {
+        self.silence(now_seconds());
+    }
+}
+
+/// How the pump runs: on a thread of its own, or called by the app's frame.
+enum Driver {
+    Frame(ChordMidiPump),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code, reason = "no threads on the web"))]
+    Thread {
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    },
+}
+
+/// A pump for one sink, with its driver. Dropping it silences the sink.
+pub(crate) struct ChordMidi {
+    ring: Arc<MidiRing>,
+    driver: Driver,
+}
+
+impl ChordMidi {
+    /// The pump for `sink`; on a thread when `threaded`, else driven by
+    /// [`ChordMidi::drain`].
+    pub(crate) fn new(
+        ring: Arc<MidiRing>,
+        sink: Box<dyn TimedMidiSink>,
+        channel: u8,
+        velocity: u8,
+        threaded: bool,
+    ) -> Self {
+        let pump = ChordMidiPump::new(Arc::clone(&ring), sink, channel, velocity);
+        let driver = if threaded { spawn(pump) } else { Driver::Frame(pump) };
+        Self { ring, driver }
+    }
+
+    /// Ask the pump to silence the notes it sounds, at its next drain.
+    pub(crate) fn request_silence(&self) {
+        self.ring.silence.store(true, Ordering::Relaxed);
+    }
+
+    /// Send what is due; only a frame-driven pump does anything here.
+    pub(crate) fn drain(&mut self, now: f64) {
+        if let Driver::Frame(pump) = &mut self.driver {
+            pump.drain(now);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn(mut pump: ChordMidiPump) -> Driver {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let thread = std::thread::Builder::new().name("chord-midi".into()).spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            pump.drain(now_seconds());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    match thread {
+        Ok(thread) => Driver::Thread { stop, thread: Some(thread) },
+        Err(e) => {
+            log::error!("Cannot start the chord MIDI thread: {e}");
+            Driver::Thread { stop, thread: None }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn(pump: ChordMidiPump) -> Driver {
+    Driver::Frame(pump)
+}
+
+impl Drop for ChordMidi {
+    fn drop(&mut self) {
+        if let Driver::Thread { stop, thread } = &mut self.driver {
+            stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        At(f64, Vec<u8>),
+        AllOff(u8),
+    }
+
+    /// Records what it is sent.
+    struct Fake(Arc<Mutex<Vec<Sent>>>);
+
+    impl TimedMidiSink for Fake {
+        fn send_at(&mut self, at_seconds: f64, bytes: &[u8]) {
+            self.0.lock().unwrap().push(Sent::At(at_seconds, bytes.to_vec()));
+        }
+        fn all_notes_off(&mut self, channel: u8) {
+            self.0.lock().unwrap().push(Sent::AllOff(channel));
+        }
+    }
+
+    #[test]
+    fn records_round_trip() {
+        assert_eq!(decode(note_record(true, 60, 123_456)), (KIND_NOTE_ON, 60, 123_456));
+        assert_eq!(decode(note_record(false, 127, 0)), (KIND_NOTE_OFF, 127, 0));
+        assert_eq!(decode(anchor_record(1 << 40)), (KIND_ANCHOR, 0, 1 << 40));
+    }
+
+    #[test]
+    fn full_ring_drops_and_counts_records() {
+        let ring = MidiRing::new();
+        for i in 0..CAPACITY as u64 + 3 {
+            ring.push(anchor_record(i));
+        }
+        assert_eq!(ring.dropped(), 3);
+        assert_eq!(ring.pop(), Some(anchor_record(0)));
+    }
+
+    #[test]
+    fn notes_are_sent_at_their_sample_time_after_the_latest_anchor() {
+        let ring = Arc::new(MidiRing::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 2, 90);
+        ring.set_rate(1000);
+        ring.set_latency(0.5);
+        ring.push(anchor_record(0));
+        ring.push(note_record(true, 60, 100));
+        pump.drain(10.0);
+        ring.push(anchor_record(1000));
+        ring.push(note_record(false, 60, 1500));
+        pump.drain(11.0);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                // anchor at 10 s, sample 100 is 0.1 s after it, plus 0.5 s latency.
+                Sent::At(10.6, vec![0x92, 60, 90]),
+                // anchor at 11 s, sample 1500 is 0.5 s after it.
+                Sent::At(11.5 + 0.5, vec![0x82, 60, 0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn silence_ends_what_sounds_and_sends_all_notes_off() {
+        let ring = Arc::new(MidiRing::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 0, 100);
+        ring.push(anchor_record(0));
+        ring.push(note_record(true, 57, 0));
+        pump.drain(0.0);
+        ring.silence.store(true, Ordering::Relaxed);
+        pump.drain(1.0);
+        let sent = log.lock().unwrap();
+        assert_eq!(sent[1], Sent::At(1.0, vec![0x80, 57, 0]));
+        assert_eq!(sent[2], Sent::AllOff(0));
+    }
+
+    use crate::{Audio, AudioSettings, MetronomeSource, PlaybackOptions, Played, PlayerState};
+    use grooph_measure::chord::ChordProgression;
+    use grooph_measure::click::meter_click_bar;
+    use grooph_measure::{Score, TimeSignature};
+
+    const RATE: u32 = 48_000;
+    const BPM: u32 = 100;
+    /// The latency the default estimate adds to every note time.
+    const L: f64 = MIDI_LATENCY_S;
+
+    /// What the fake clock does to the playback during a run.
+    #[derive(Clone, Copy)]
+    enum Action {
+        Stop,
+        RemoveChords,
+    }
+
+    /// Plays `progression` over `measures` bars of 4/4 at 100 bpm for
+    /// `seconds`. The pump runs every 1024 samples on the sample clock, so
+    /// each sample is rendered exactly when it is due. Returns the MIDI log
+    /// and the rendered samples.
+    fn play(
+        progression: &str,
+        measures: usize,
+        seconds: f64,
+        chord_pad: bool,
+        metronome: bool,
+        count_in: bool,
+        actions: &[(f64, Action)],
+    ) -> (Vec<Sent>, Vec<f32>) {
+        let ts = TimeSignature::FOUR_FOUR;
+        let score = Score::new((0..measures).map(|_| meter_click_bar(ts)).collect());
+        let mut options = PlaybackOptions {
+            played: Played::Clicks,
+            chords: Some(ChordProgression::parse(progression).unwrap()),
+            chord_pad,
+            count_in,
+            ..Default::default()
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut audio = Audio::new(BPM).unwrap();
+        audio.skip_output = true;
+        audio.set_audio_settings(AudioSettings {
+            metronome_muted: !metronome,
+            ..Default::default()
+        });
+        audio.set_playback_options(options.clone());
+        audio.set_chord_midi(Some(Box::new(Fake(Arc::clone(&log)))), 0, 100);
+        audio.update(&PlayerState::Playing, BPM, &score, 0.0);
+        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
+        let total = (seconds * f64::from(RATE)) as usize;
+        let mut samples = Vec::with_capacity(total);
+        let mut pending = actions.to_vec();
+        for n in 0..total {
+            let now = n as f64 / f64::from(RATE);
+            if n % 1024 == 0 {
+                audio.pump_chord_midi(now);
+            }
+            while pending.first().is_some_and(|&(at, _)| now >= at) {
+                match pending.remove(0).1 {
+                    Action::Stop => {
+                        audio.update(&PlayerState::Stopped, BPM, &score, now);
+                    }
+                    Action::RemoveChords => {
+                        options.chords = None;
+                        audio.set_playback_options(options.clone());
+                        audio.update(&PlayerState::Playing, BPM, &score, now);
+                    }
+                }
+            }
+            samples.push(source.next().unwrap());
+        }
+        audio.pump_chord_midi(total as f64 / f64::from(RATE));
+        let sent = std::mem::take(&mut *log.lock().unwrap());
+        (sent, samples)
+    }
+
+    /// The note events of a log: (time, note-on?, note).
+    fn events(sent: &[Sent]) -> Vec<(f64, bool, u8)> {
+        sent.iter()
+            .filter_map(|s| match s {
+                Sent::At(t, bytes) if bytes[0] & 0xF0 == 0x90 => Some((*t, true, bytes[1])),
+                Sent::At(t, bytes) if bytes[0] & 0xF0 == 0x80 => Some((*t, false, bytes[1])),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn shown(events: &[(f64, bool, u8)]) -> Vec<String> {
+        events
+            .iter()
+            .map(|(t, on, n)| format!("{t:.4}{}{n}", if *on { "+" } else { "-" }))
+            .collect()
+    }
+
+    /// Asserts the note events `got` are `want`: same notes and on/off in
+    /// order, each time within 2 ms.
+    fn assert_events(got: &[(f64, bool, u8)], want: &[(f64, bool, u8)]) {
+        assert_eq!(got.len(), want.len(), "got {:?}\nwant {:?}", shown(got), shown(want));
+        for (g, w) in got.iter().zip(want) {
+            assert!(
+                (g.0 - w.0).abs() < 0.002 && g.1 == w.1 && g.2 == w.2,
+                "got {:?}\nwant {:?}",
+                shown(got),
+                shown(want)
+            );
+        }
+    }
+
+    /// Note-ons of `notes` at `at` (the chord starts).
+    fn ons(at: f64, notes: &[u8]) -> Vec<(f64, bool, u8)> {
+        notes.iter().map(|&n| (at, true, n)).collect()
+    }
+
+    /// Note-offs of `notes` at `at` (the chord ends).
+    fn offs(at: f64, notes: &[u8]) -> Vec<(f64, bool, u8)> {
+        notes.iter().map(|&n| (at, false, n)).collect()
+    }
+
+    const AM: [u8; 3] = [57, 60, 64];
+    const F: [u8; 3] = [53, 57, 60];
+    const C: [u8; 3] = [48, 52, 55];
+    const G: [u8; 3] = [55, 59, 62];
+
+    #[test]
+    fn chords_go_out_as_midi_when_they_sound_at_100_bpm() {
+        // Am|F|C|G at 100 bpm: 2.4 s a chord. Each chord's notes end where the next begins.
+        let (sent, _) = play("Am|F|C|G", 1, 10.0, true, true, false, &[]);
+        let mut want = ons(L, &AM);
+        want.extend(offs(2.4 + L, &AM));
+        want.extend(ons(2.4 + L, &F));
+        want.extend(offs(4.8 + L, &F));
+        want.extend(ons(4.8 + L, &C));
+        want.extend(offs(7.2 + L, &C));
+        want.extend(ons(7.2 + L, &G));
+        want.extend(offs(9.6 + L, &G));
+        want.extend(ons(9.6 + L, &AM));
+        assert_events(&events(&sent), &want);
+    }
+
+    #[test]
+    fn two_chords_in_a_bar_split_the_bar_evenly() {
+        // Am F | C G: a chord every 1.2 s; the progression wraps at 4.8 s.
+        let (sent, _) = play("Am F|C G", 2, 5.5, true, true, false, &[]);
+        let mut want = ons(L, &AM);
+        want.extend(offs(1.2 + L, &AM));
+        want.extend(ons(1.2 + L, &F));
+        want.extend(offs(2.4 + L, &F));
+        want.extend(ons(2.4 + L, &C));
+        want.extend(offs(3.6 + L, &C));
+        want.extend(ons(3.6 + L, &G));
+        want.extend(offs(4.8 + L, &G));
+        want.extend(ons(4.8 + L, &AM));
+        assert_events(&events(&sent), &want);
+    }
+
+    #[test]
+    fn the_progression_loops_on_its_own_across_score_loops() {
+        // Am|F|C over two bars (the score loops every 4.8 s): the progression
+        // goes on from C to Am and F, whatever the score's length.
+        let (sent, _) = play("Am|F|C", 2, 10.0, true, true, false, &[]);
+        let want = [
+            (0.0, AM.as_slice()),
+            (2.4, F.as_slice()),
+            (4.8, C.as_slice()),
+            (7.2, AM.as_slice()),
+            (9.6, F.as_slice()),
+        ];
+        let starts: Vec<(f64, u8)> = events(&sent)
+            .into_iter()
+            .filter(|(_, on, _)| *on)
+            .scan(f64::NEG_INFINITY, |last, (t, _, n)| {
+                // Only the first note-on of each chord: the notes of a chord share its start.
+                let first = t - *last > 0.001;
+                *last = t;
+                Some(first.then_some((t, n)))
+            })
+            .flatten()
+            .collect();
+        assert_eq!(starts.len(), want.len());
+        for ((t, bass), (at, notes)) in starts.iter().zip(want) {
+            assert!((t - (at + L)).abs() < 0.002, "{t} for {at}");
+            assert_eq!(*bass, notes[0], "the bass of the chord at {at}");
+        }
+    }
+
+    #[test]
+    fn stopping_ends_the_sounding_notes_and_starts_none() {
+        // Stopped at 3 s, within F: its notes end then, nothing starts after.
+        let (sent, _) = play("Am|F|C|G", 1, 6.0, true, true, false, &[(3.0, Action::Stop)]);
+        let ev = events(&sent);
+        assert!(ev.iter().all(|(t, on, _)| !on || *t < 3.0 + L), "{:?}", shown(&ev));
+        let ends = offs(3.0 + L, &F);
+        for want in &ends {
+            assert!(
+                ev.iter().any(|e| !e.1 && e.2 == want.2 && (e.0 - want.0).abs() < 0.07),
+                "F note {} not ended near the stop: {:?}",
+                want.2,
+                shown(&ev)
+            );
+        }
+        // No note is left on.
+        let mut sounding = [false; 128];
+        for (_, on, n) in &ev {
+            sounding[usize::from(*n)] = *on;
+        }
+        assert!(sounding.iter().all(|s| !s), "stuck notes: {:?}", shown(&ev));
+    }
+
+    #[test]
+    fn removing_the_chords_while_playing_ends_their_notes() {
+        let (sent, _) = play("Am|F|C|G", 1, 6.0, true, true, false, &[(2.0, Action::RemoveChords)]);
+        let ev = events(&sent);
+        let mut sounding = [false; 128];
+        for (_, on, n) in &ev {
+            sounding[usize::from(*n)] = *on;
+        }
+        assert!(sounding.iter().all(|s| !s), "stuck notes: {:?}", shown(&ev));
+        assert!(ev.iter().all(|(t, on, _)| !on || *t < 2.0 + 0.05), "{:?}", shown(&ev));
+    }
+
+    #[test]
+    fn chord_pad_off_silences_the_pad_only() {
+        // Metronome silent: with the pad on, the chords are heard; with it off, nothing is.
+        let (with_pad, heard) = play("Am|F|C|G", 1, 4.0, true, false, false, &[]);
+        let (without_pad, silent) = play("Am|F|C|G", 1, 4.0, false, false, false, &[]);
+        assert!(heard.iter().any(|s| s.abs() > 0.01));
+        assert!(silent.iter().all(|s| *s == 0.0));
+        assert_eq!(events(&with_pad), events(&without_pad));
+        assert!(!events(&without_pad).is_empty());
+    }
+
+    #[test]
+    fn no_chord_is_sent_during_the_count_in() {
+        // One bar of count-in (2.4 s) before the first chord.
+        let (sent, _) = play("Am|F|C|G", 1, 3.0, true, true, true, &[]);
+        let ev = events(&sent);
+        assert!(ev.iter().all(|(t, _, _)| *t >= 2.4), "{:?}", shown(&ev));
+        assert_events(&ev, &ons(2.4 + L, &AM));
+    }
+}

@@ -1,3 +1,4 @@
+mod midi_out;
 mod output;
 mod schedule;
 mod sounds;
@@ -6,6 +7,7 @@ mod trainer;
 mod voices;
 mod wav;
 
+pub use midi_out::MIDI_LATENCY_S;
 pub use sounds::Sound;
 pub use trainer::{GapClick, GapMode, GapMute, RampEnd, RampUnit, TempoRamp};
 
@@ -21,7 +23,9 @@ use grooph_measure::head::MixerGroup;
 use grooph_measure::swing::Swing;
 use grooph_measure::tempo::ScoreTiming;
 use grooph_measure::{BarRange, Instrument, Score};
+use grooph_midi::TimedMidiSink;
 use log::{debug, error, info, trace, warn};
+use midi_out::{ChordMidi, MidiRing};
 use rodio::Source;
 use rodio::source::Function as RodioFunction;
 use schedule::{Schedule, SoundType};
@@ -253,7 +257,7 @@ impl AudioSettings {
 }
 
 /// Playback extras that are not part of the click sound design.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlaybackOptions {
     /// Play one bar of clicks before the score starts.
     pub count_in: bool,
@@ -272,6 +276,9 @@ pub struct PlaybackOptions {
     /// The chords sounding under the score: each bar's chords split it
     /// evenly, and the progression loops over its bars on its own. None: no chords.
     pub chords: Option<ChordProgression>,
+    /// Whether the chord pad, the chords the click sounds, plays. False
+    /// silences the pad only: chord MIDI out is unaffected.
+    pub chord_pad: bool,
     /// What the played score is.
     pub played: Played,
     /// The bars that play and loop (the loop range); `None` plays and loops
@@ -279,6 +286,23 @@ pub struct PlaybackOptions {
     /// bar's meter and, when it changes while playing, takes the new range
     /// over at the next barline (see [`BarRange::next_bar`]).
     pub range: Option<BarRange>,
+}
+
+impl Default for PlaybackOptions {
+    fn default() -> Self {
+        Self {
+            count_in: false,
+            ghost_notes: None,
+            swing: Swing::default(),
+            gap: GapClick::default(),
+            ramp: TempoRamp::default(),
+            click: ClickBars::default(),
+            chords: None,
+            chord_pad: true,
+            played: Played::default(),
+            range: None,
+        }
+    }
 }
 
 /// The voice of a click bar that holds its counter rhythm, in
@@ -343,8 +367,15 @@ pub struct Audio {
     watchdog: Watchdog,
     /// The output stopped on its own, see [`Audio::take_output_lost`].
     output_lost: bool,
+    /// Tests drive the source themselves: no device is opened, so no second
+    /// source writes the MIDI ring.
+    #[cfg(test)]
+    pub(crate) skip_output: bool,
     /// Closes the output after a while stopped.
     idle: IdleTimer,
+    /// Chord notes as MIDI, see [`Audio::set_chord_midi`].
+    midi_ring: Arc<MidiRing>,
+    chord_midi: Option<ChordMidi>,
 }
 
 /// Updates to wait before opening the output device again once it failed:
@@ -390,6 +421,9 @@ struct PlaybackState {
     // A start the audio thread has not taken over yet. Set and cleared under
     // the lock with `starts`; read without it.
     start_pending: Arc<AtomicBool>,
+    // Chord MIDI: the ring the audio thread writes, and whether it is on.
+    midi_ring: Arc<MidiRing>,
+    midi_on: bool,
 }
 
 impl Debug for PlaybackState {
@@ -421,6 +455,7 @@ struct PlaybackPlan {
     count_in: Option<Arc<CountInPlan>>,
     gap: GapClick,
     ramp: TempoRamp,
+    chord_pad: bool,
 }
 
 /// Everything a [`PlaybackPlan`] is built from.
@@ -454,6 +489,7 @@ impl Audio {
             count_in: None,
             gap: GapClick::default(),
             ramp: TempoRamp::default(),
+            chord_pad: true,
         });
         let params = PlaybackParams {
             plan: Arc::clone(&plan),
@@ -462,6 +498,7 @@ impl Audio {
         };
 
         let start_pending = Arc::new(AtomicBool::new(false));
+        let midi_ring = Arc::new(MidiRing::new());
         let shared_state = Arc::new(Mutex::new(PlaybackState {
             params,
             is_dirty: false,
@@ -471,6 +508,8 @@ impl Audio {
             shift: 0.0,
             starts: 0,
             start_pending: Arc::clone(&start_pending),
+            midi_ring: Arc::clone(&midi_ring),
+            midi_on: false,
         }));
 
         Some(Self {
@@ -488,7 +527,11 @@ impl Audio {
             reopen_wait: 0,
             watchdog: Watchdog::default(),
             output_lost: false,
+            #[cfg(test)]
+            skip_output: false,
             idle: IdleTimer::default(),
+            midi_ring,
+            chord_midi: None,
         })
     }
 
@@ -510,6 +553,15 @@ impl Audio {
         let was_playing = self.sent_state == PlayerState::Playing;
         let plan = self.plan(bpm, score);
         self.publish(player_state, plan);
+        if was_playing
+            && *player_state != PlayerState::Playing
+            && let Some(chord_midi) = &self.chord_midi
+        {
+            chord_midi.request_silence();
+        }
+        if let Some(chord_midi) = &mut self.chord_midi {
+            chord_midi.drain(now);
+        }
         self.drop_released_plans();
         if self.watch_output(now) && was_playing {
             // Not opened again right away: the app stops first, and on the
@@ -603,8 +655,15 @@ impl Audio {
         };
         let count_in =
             if options.count_in { count_in_plan(score, options.range).map(Arc::new) } else { None };
-        let plan =
-            PlaybackPlan { bpm, timing, schedule, count_in, gap: options.gap, ramp: options.ramp };
+        let plan = PlaybackPlan {
+            bpm,
+            timing,
+            schedule,
+            count_in,
+            gap: options.gap,
+            ramp: options.ramp,
+            chord_pad: options.chord_pad,
+        };
         // Inputs that changed back keep the plan the audio thread already has.
         let plan =
             if *self.sent_plan == plan { Arc::clone(&self.sent_plan) } else { Arc::new(plan) };
@@ -667,6 +726,10 @@ impl Audio {
     }
 
     fn start_sink(&mut self, now: f64) {
+        #[cfg(test)]
+        if self.skip_output {
+            return;
+        }
         debug!("Starting sink.");
         match Output::open(Arc::clone(&self.shared_state)) {
             Ok(output) => {
@@ -696,6 +759,54 @@ impl Audio {
 
     pub fn set_playback_options(&mut self, options: PlaybackOptions) {
         self.options = options;
+    }
+
+    /// Send the chord notes as MIDI to `sink` (None: no MIDI) on `channel`
+    /// (0-15) at `velocity`. A note goes out at the time its chord sounds,
+    /// see [`MIDI_LATENCY_S`] for the latency it is sent ahead by. A sink
+    /// that is replaced or removed is silenced: its sounding notes end.
+    pub fn set_chord_midi(
+        &mut self,
+        sink: Option<Box<dyn TimedMidiSink>>,
+        channel: u8,
+        velocity: u8,
+    ) {
+        lock(&self.shared_state).midi_on = false;
+        // Dropped first: the old sink's notes end before the new one plays.
+        self.chord_midi = None;
+        let Some(sink) = sink else {
+            lock(&self.shared_state).is_dirty = true;
+            return;
+        };
+        // Natively a thread pumps the notes; the web (and the tests) call
+        // `pump_chord_midi` from the frame.
+        let threaded = !cfg!(any(target_arch = "wasm32", test));
+        let velocity = velocity.clamp(1, 127);
+        self.chord_midi = Some(ChordMidi::new(
+            Arc::clone(&self.midi_ring),
+            sink,
+            channel & 0x0F,
+            velocity,
+            threaded,
+        ));
+        let mut shared = lock(&self.shared_state);
+        shared.midi_on = true;
+        shared.is_dirty = true;
+    }
+
+    /// The delay from a sample's render to its sound (s), for the chord MIDI
+    /// times. Defaults to [`MIDI_LATENCY_S`]; set it to the output's buffer.
+    pub fn set_midi_latency(&mut self, seconds: f64) {
+        self.midi_ring.set_latency(seconds);
+    }
+
+    /// Send the chord MIDI that is due, at app-clock time `now`. Only a sink
+    /// that the app's frame pumps needs this (on the web); a native sink's
+    /// thread does it itself, and this does nothing for it.
+    pub fn pump_chord_midi(&mut self, now: f64) {
+        if let Some(chord_midi) = &mut self.chord_midi {
+            chord_midi.drain(now);
+        }
     }
 
     /// A play started: the next [`Audio::update`] starts the score over,
@@ -838,6 +949,9 @@ fn count_in_plan(score: &Score, range: Option<BarRange>) -> Option<CountInPlan> 
 /// Audio source that drives the metronome: a small orchestrator wiring a
 /// [`TickSource`] (timing) and a [`VoiceMixer`] (synthesis) together with
 /// the shared `PlaybackState` for cross-thread communication with the app.
+/// Most notes a chord sounds as MIDI at once.
+const MAX_HELD: usize = 16;
+
 struct MetronomeSource {
     shared_state: Arc<Mutex<PlaybackState>>,
     local_params: PlaybackParams,
@@ -855,6 +969,12 @@ struct MetronomeSource {
     samples_processed: usize,
     /// `samples_processed` for the UI thread, updated every 1024 samples.
     rendered: Arc<AtomicU64>,
+    /// The chord MIDI ring, and whether chord notes go out as MIDI.
+    midi_ring: Arc<MidiRing>,
+    midi_on: bool,
+    /// The notes of the chord sounding as MIDI, for their note-offs.
+    held: [u8; MAX_HELD],
+    held_len: usize,
     /// Every sound started, with the bar it sounded in (`None` in the
     /// count-in), for the tests.
     #[cfg(test)]
@@ -872,10 +992,20 @@ impl MetronomeSource {
         allow(dead_code, reason = "only an output device makes a source")
     )]
     fn with_sample_rate(shared: Arc<Mutex<PlaybackState>>, sample_rate: u32) -> Self {
-        let (local_params, is_playing, starts) = {
+        let (local_params, is_playing, starts, midi_ring, midi_on) = {
             let state = lock(&shared);
-            (state.params.clone(), state.playing_state.clone(), state.starts)
+            (
+                state.params.clone(),
+                state.playing_state.clone(),
+                state.starts,
+                Arc::clone(&state.midi_ring),
+                state.midi_on,
+            )
         };
+        midi_ring.set_rate(sample_rate);
+        if midi_on {
+            midi_ring.push(midi_out::anchor_record(0));
+        }
 
         let seed = local_params.seed;
         let mut tick_source = TickSource::new(sample_rate);
@@ -895,6 +1025,10 @@ impl MetronomeSource {
             sample_rate,
             samples_processed: 0,
             rendered: Arc::default(),
+            midi_ring,
+            midi_on,
+            held: [0; MAX_HELD],
+            held_len: 0,
             #[cfg(test)]
             heard: Vec::new(),
         }
@@ -951,6 +1085,10 @@ impl MetronomeSource {
             self.starts = shared_state.starts;
 
             self.player_state = shared_state.playing_state.clone();
+            if shared_state.midi_on && !self.midi_on {
+                self.midi_ring.push(midi_out::anchor_record(self.samples_processed as u64));
+            }
+            self.midi_on = shared_state.midi_on;
             // Only reference counts change: the UI keeps the old plan alive
             // and frees it, see `Audio::drop_released_plans`.
             self.local_params = shared_state.params.clone();
@@ -976,6 +1114,39 @@ impl MetronomeSource {
 }
 
 impl MetronomeSource {
+    /// Chord MIDI at the start of a chord: the note-offs of the chord before,
+    /// then the note-ons of this one, unless `silenced` (a gap bar).
+    fn chord_event(&mut self, chord_bar: u64, slot: u8, silenced: bool) {
+        if !self.midi_on {
+            return;
+        }
+        self.release_held();
+        if silenced {
+            return;
+        }
+        let Some(notes) = self.local_params.plan.schedule.voicing_at(chord_bar, slot) else {
+            return;
+        };
+        let sample = self.samples_processed as u64;
+        for &note in notes {
+            if self.held_len == MAX_HELD {
+                break;
+            }
+            self.midi_ring.push(midi_out::note_record(true, note, sample));
+            self.held[self.held_len] = note;
+            self.held_len += 1;
+        }
+    }
+
+    /// Note-offs for the notes of the chord that sounds as MIDI.
+    fn release_held(&mut self) {
+        let sample = self.samples_processed as u64;
+        for &note in &self.held[..self.held_len] {
+            self.midi_ring.push(midi_out::note_record(false, note, sample));
+        }
+        self.held_len = 0;
+    }
+
     /// Bar being played, with the gap click decision for it.
     fn current_bar(&mut self) -> Option<BarState> {
         if self.player_state != PlayerState::Playing || self.tick_source.in_count_in() {
@@ -1006,6 +1177,13 @@ impl Iterator for MetronomeSource {
     fn next(&mut self) -> Option<Self::Item> {
         self.update_local_state();
         self.update_shared_state();
+        // Playback stopped or the score has no chords any more: no note stays on.
+        if self.held_len > 0
+            && (self.player_state != PlayerState::Playing
+                || !self.local_params.plan.schedule.has_chords())
+        {
+            self.release_held();
+        }
 
         if self.player_state == PlayerState::Playing {
             self.triggered.clear();
@@ -1019,23 +1197,29 @@ impl Iterator for MetronomeSource {
             let bar = self.current_bar();
             let muted = bar.is_some_and(|b| b.muted);
             let mute = self.local_params.plan.gap.mute;
-            for &sound in &self.triggered {
+            for i in 0..self.triggered.len() {
+                let sound = self.triggered[i];
+                if let SoundType::Chord { bar: chord_bar, slot } = sound {
+                    let silenced = muted && sound.muted_by(mute);
+                    #[cfg(test)]
+                    self.heard.push((bar.map(|b| b.bar), sound));
+                    self.chord_event(chord_bar, slot, silenced);
+                    if !silenced
+                        && self.local_params.plan.chord_pad
+                        && let Some(chord) =
+                            self.local_params.plan.schedule.chord_at(chord_bar, slot)
+                    {
+                        self.voices.trigger(sounds::chord_patch(&chord));
+                    }
+                    continue;
+                }
                 let settings = &self.local_params.audio_settings;
                 if (muted && sound.muted_by(mute)) || sound.profile(settings).gain <= 0.0 {
                     continue;
                 }
                 #[cfg(test)]
                 self.heard.push((bar.map(|b| b.bar), sound));
-                let patch = match sound {
-                    SoundType::Chord { bar, slot } => {
-                        let Some(chord) = self.local_params.plan.schedule.chord_at(bar, slot)
-                        else {
-                            continue;
-                        };
-                        sounds::chord_patch(&chord)
-                    }
-                    _ => sound.patch(&self.local_params.audio_settings),
-                };
+                let patch = sound.patch(&self.local_params.audio_settings);
                 self.voices.trigger(patch);
             }
         }
@@ -1043,6 +1227,9 @@ impl Iterator for MetronomeSource {
         self.samples_processed += 1;
         if self.samples_processed.is_multiple_of(1024) {
             self.rendered.store(self.samples_processed as u64, Ordering::Relaxed);
+        }
+        if self.midi_on && self.samples_processed.is_multiple_of(midi_out::ANCHOR_EVERY) {
+            self.midi_ring.push(midi_out::anchor_record(self.samples_processed as u64));
         }
         Some(self.voices.next_sample())
     }
@@ -1182,6 +1369,7 @@ mod tests {
             count_in,
             gap: GapClick::default(),
             ramp: TempoRamp::default(),
+            chord_pad: true,
         })
     }
 

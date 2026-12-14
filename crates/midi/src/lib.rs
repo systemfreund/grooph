@@ -7,10 +7,12 @@ mod error;
 mod input;
 #[cfg(not(feature = "device"))]
 mod no_device;
+mod output;
 mod source;
 
 pub use error::{Error, Result};
 pub use input::{ClockSync, ClockSyncConfig, MidiClockState, MidiInput, MidiInputEvent};
+pub use output::TimedMidiSink;
 pub use source::MidiMessageSource;
 
 /// MIDI note number type (0-127)
