@@ -75,6 +75,13 @@ pub enum ChordQuality {
     Dominant7Flat9Suspended4,
     Dominant7Flat5Sharp9,
     Dominant7Sharp9Sharp11,
+    MajorNinthSharp11,
+    NinthFlat5,
+    MajorThirteenth,
+    Dominant7Flat9Sharp9,
+    Dominant7Flat13Suspended4,
+    ThirteenthSharp9,
+    MinorAugmented,
 }
 
 /// Why a chord or progression did not parse.
@@ -102,7 +109,7 @@ pub struct ChordProgression {
 const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 
 impl ChordQuality {
-    pub const ALL: [ChordQuality; 51] = [
+    pub const ALL: [ChordQuality; 58] = [
         ChordQuality::Major,
         ChordQuality::Minor,
         ChordQuality::Dominant7,
@@ -154,6 +161,13 @@ impl ChordQuality {
         ChordQuality::Dominant7Flat9Suspended4,
         ChordQuality::Dominant7Flat5Sharp9,
         ChordQuality::Dominant7Sharp9Sharp11,
+        ChordQuality::MajorNinthSharp11,
+        ChordQuality::NinthFlat5,
+        ChordQuality::MajorThirteenth,
+        ChordQuality::Dominant7Flat9Sharp9,
+        ChordQuality::Dominant7Flat13Suspended4,
+        ChordQuality::ThirteenthSharp9,
+        ChordQuality::MinorAugmented,
     ];
 
     /// The symbol after the root, as [`Display`] writes it.
@@ -210,6 +224,13 @@ impl ChordQuality {
             ChordQuality::Dominant7Flat9Suspended4 => "7b9sus4",
             ChordQuality::Dominant7Flat5Sharp9 => "7b5#9",
             ChordQuality::Dominant7Sharp9Sharp11 => "7#9#11",
+            ChordQuality::MajorNinthSharp11 => "maj9#11",
+            ChordQuality::NinthFlat5 => "9b5",
+            ChordQuality::MajorThirteenth => "maj13",
+            ChordQuality::Dominant7Flat9Sharp9 => "7b9#9",
+            ChordQuality::Dominant7Flat13Suspended4 => "7b13sus4",
+            ChordQuality::ThirteenthSharp9 => "13#9",
+            ChordQuality::MinorAugmented => "m+",
         }
     }
 
@@ -248,6 +269,7 @@ impl ChordQuality {
             ChordQuality::Dominant7Flat13 => &[0, 4, 7, 10, 20],
             ChordQuality::Dominant7Flat9Flat13 => &[0, 4, 7, 10, 13, 20],
             ChordQuality::Dominant7Flat9Sharp11 => &[0, 4, 7, 10, 13, 18],
+            // The 5 is left out: the altered tones are the 3, the b7 and the tensions.
             ChordQuality::Dominant7Alt => &[0, 4, 10, 15, 20],
             ChordQuality::NinthSharp11 => &[0, 4, 7, 10, 14, 18],
             ChordQuality::NinthSharp5 => &[0, 4, 8, 10, 14],
@@ -270,6 +292,13 @@ impl ChordQuality {
             ChordQuality::Dominant7Flat9Suspended4 => &[0, 5, 7, 10, 13],
             ChordQuality::Dominant7Flat5Sharp9 => &[0, 4, 6, 10, 15],
             ChordQuality::Dominant7Sharp9Sharp11 => &[0, 4, 7, 10, 15, 18],
+            ChordQuality::MajorNinthSharp11 => &[0, 4, 7, 11, 14, 18],
+            ChordQuality::NinthFlat5 => &[0, 4, 6, 10, 14],
+            ChordQuality::MajorThirteenth => &[0, 4, 7, 11, 14, 21],
+            ChordQuality::Dominant7Flat9Sharp9 => &[0, 4, 7, 10, 13, 15],
+            ChordQuality::Dominant7Flat13Suspended4 => &[0, 5, 7, 10, 20],
+            ChordQuality::ThirteenthSharp9 => &[0, 4, 7, 10, 15, 21],
+            ChordQuality::MinorAugmented => &[0, 3, 8],
         }
     }
 
@@ -297,6 +326,7 @@ impl ChordQuality {
             "7#5#9" => Some(ChordQuality::Dominant7Sharp9Sharp5),
             "7#9b13" => Some(ChordQuality::Dominant7Alt),
             "7b9sus" => Some(ChordQuality::Dominant7Flat9Suspended4),
+            "7b13sus" => Some(ChordQuality::Dominant7Flat13Suspended4),
             "Δ7" | "Δ" => Some(ChordQuality::Major7),
             _ => None,
         }
@@ -632,6 +662,25 @@ mod tests {
     }
 
     #[test]
+    fn the_standard_remaining_qualities_sound_their_tones() {
+        let tones = |text: &str| {
+            let mut tones = chord(text).pitch_classes();
+            tones.sort_unstable();
+            tones
+        };
+        // C = 0: maj9#11 = 1 3 5 7 9 #11; 9b5 = 1 3 b5 b7 9; maj13 = 1 3 5 7 9 13.
+        assert_eq!(tones("Cmaj9#11"), vec![0, 2, 4, 6, 7, 11]);
+        assert_eq!(tones("C9b5"), vec![0, 2, 4, 6, 10]);
+        assert_eq!(tones("Cmaj13"), vec![0, 2, 4, 7, 9, 11]);
+        // 7b9#9 = 1 3 5 b7 b9 #9; 7b13sus4 = 1 4 5 b7 b13; 13#9 = 1 3 5 b7 #9 13.
+        assert_eq!(tones("C7b9#9"), vec![0, 1, 3, 4, 7, 10]);
+        assert_eq!(tones("C7b13sus4"), vec![0, 5, 7, 8, 10]);
+        assert_eq!(tones("C13#9"), vec![0, 3, 4, 7, 9, 10]);
+        // m+ = 1 b3 #5: the minor chord with its fifth raised.
+        assert_eq!(tones("Cm+"), vec![0, 3, 8]);
+    }
+
+    #[test]
     fn every_quality_sounds_each_tone_once() {
         for quality in ChordQuality::ALL {
             let pitches = Chord { root: 0, quality, bass: None }.pitch_classes();
@@ -657,6 +706,7 @@ mod tests {
             "7#9#5", "7b9#5", "7b5b9", "7#11", "7b13", "7b9b13", "7b9#11", "7alt", "9#11", "9#5",
             "9sus4", "13b9", "13#11", "13sus4", "69", "m69", "m9", "m11", "mb6", "maj7#11",
             "maj7#5", "maj9", "mmaj9", "m7b9", "add9", "madd9", "7b9sus4", "7b5#9", "7#9#11",
+            "maj9#11", "9b5", "maj13", "7b9#9", "7b13sus4", "13#9", "m+",
         ] {
             assert_eq!(chord(&format!("G{symbol}")).to_string(), format!("G{symbol}"));
         }
@@ -670,6 +720,7 @@ mod tests {
             ("C9sus", "C9sus4"),
             ("C13sus", "C13sus4"),
             ("C7b9sus", "C7b9sus4"),
+            ("C7b13sus", "C7b13sus4"),
             ("C7#5#9", "C7#9#5"),
             ("C7#9b13", "C7alt"),
             ("CΔ7", "Cmaj7"),

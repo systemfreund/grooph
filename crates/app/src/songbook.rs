@@ -210,6 +210,13 @@ fn strip_brackets(bar: &str) -> String {
 /// quality mapped by [`quality_symbol`]. The bass is checked by
 /// [`ChordProgression::parse`].
 fn chord_symbol(token: &str) -> Result<String, String> {
+    // `Am/maj7` is the minor-major seventh of its minor root (every such
+    // slot in the file has one): `Ammaj7`, with any bass after it kept.
+    if let Some((main, rest)) = token.split_once("/maj7")
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return chord_symbol(&format!("{main}maj7{rest}"));
+    }
     let unsupported = || format!("chord '{token}' is not a chord grooph shows");
     let (main, bass) = match token.split_once('/') {
         Some((main, bass)) if !bass.contains('/') => (main, Some(bass)),
@@ -268,6 +275,14 @@ fn quality_symbol(suffix: &str) -> Option<&'static str> {
         "7b9sus" | "7b9sus4" => "7b9sus4",
         "7b5#9" => "7b5#9",
         "7#9#11" => "7#9#11",
+        "maj9#11" => "maj9#11",
+        "9b5" => "9b5",
+        "maj13" => "maj13",
+        "7b9#9" => "7b9#9",
+        "7b13sus" | "7b13sus4" => "7b13sus4",
+        "13#9" => "13#9",
+        // A minor chord with its fifth raised: the minor line Dm Dmaug Dm6.
+        "maug" => "m+",
         "9#11" => "9#11",
         "9#5" => "9#5",
         "9sus" | "9sus4" => "9sus4",
@@ -427,10 +442,34 @@ mod tests {
     }
 
     #[test]
+    fn a_minor_chord_over_maj7_is_a_minor_major_seventh() {
+        // Every `X/maj7` in the file has a minor root (217 slots, 98 songs):
+        // the minor line Am Am/maj7 Am7 Am6. Its bass after `/` is kept.
+        let song =
+            one(&BASIC.replace("F7|Bb7|F7|C7", "Am/maj7|Am/maj7/G#|Dbm/maj7|Cm/maj7,Cm6")).unwrap();
+        assert_eq!(song.progression.to_string(), "Ammaj7|Ammaj7/G#|C#mmaj7|Cmmaj7 Cm6");
+    }
+
+    #[test]
+    fn maug_is_a_minor_chord_with_a_raised_fifth() {
+        // `Dm,Dmaug|Dm6`: the fifth of a minor chord raised in a minor line.
+        let song = one(&BASIC.replace("F7|Bb7|F7|C7", "Dm,Dmaug|Dm6")).unwrap();
+        assert_eq!(song.progression.to_string(), "Dm Dm+|Dm6");
+    }
+
+    #[test]
+    fn the_last_ireal_spellings_map_to_grooph_symbols() {
+        let song =
+            one(&BASIC.replace("F7|Bb7|F7|C7", "Cmaj9#11|C9b5|Cmaj13|C7b9#9|C7b13sus|C13#9"))
+                .unwrap();
+        assert_eq!(song.progression.to_string(), "Cmaj9#11|C9b5|Cmaj13|C7b9#9|C7b13sus4|C13#9");
+    }
+
+    #[test]
     fn a_quality_grooph_cannot_show_rejects_the_song_naming_it() {
-        let rejected = one(&BASIC.replace("F7|Bb7|F7|C7", "F7|Dbmaj13")).unwrap_err();
+        let rejected = one(&BASIC.replace("F7|Bb7|F7|C7", "F7|Dbsus7")).unwrap_err();
         assert_eq!(rejected.title, "Demo Blues");
-        assert!(rejected.reason.contains("Dbmaj13"), "{}", rejected.reason);
+        assert!(rejected.reason.contains("Dbsus7"), "{}", rejected.reason);
     }
 
     #[test]
