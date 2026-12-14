@@ -257,6 +257,35 @@ fn quality_symbol(suffix: &str) -> Option<&'static str> {
         "7b5" => "7b5",
         "13" => "13",
         "11" => "11",
+        "7#11" => "7#11",
+        "7b13" => "7b13",
+        "7alt" => "7alt",
+        "7#5#9" | "7#9#5" => "7#9#5",
+        "7b9#5" => "7b9#5",
+        "7b5b9" => "7b5b9",
+        "7b9b13" => "7b9b13",
+        "7b9#11" => "7b9#11",
+        "7b9sus" | "7b9sus4" => "7b9sus4",
+        "7b5#9" => "7b5#9",
+        "7#9#11" => "7#9#11",
+        "9#11" => "9#11",
+        "9#5" => "9#5",
+        "9sus" | "9sus4" => "9sus4",
+        "13b9" => "13b9",
+        "13#11" => "13#11",
+        "13sus" | "13sus4" => "13sus4",
+        "69" => "69",
+        "m69" | "-69" => "m69",
+        "m9" | "-9" => "m9",
+        "m11" | "-11" => "m11",
+        "mb6" | "-b6" => "mb6",
+        "m7b9" => "m7b9",
+        "maj9" => "maj9",
+        "mmaj9" | "-maj9" => "mmaj9",
+        "maj7#11" => "maj7#11",
+        "maj7#5" => "maj7#5",
+        "add9" => "add9",
+        "madd9" | "-add9" => "madd9",
         _ => return None,
     })
 }
@@ -382,6 +411,19 @@ mod tests {
     fn ireal_spellings_map_to_grooph_symbols() {
         let song = one(&BASIC.replace("F7|Bb7|F7|C7", "A0|D07|Gb-7|Ebaug|Bbmaj7|E7b9")).unwrap();
         assert_eq!(song.progression.to_string(), "Am7b5|Ddim7|F#m7|D#+|A#maj7|E7b9");
+    }
+
+    #[test]
+    fn the_extended_ireal_spellings_map_to_grooph_symbols() {
+        let song = one(&BASIC.replace(
+            "F7|Bb7|F7|C7",
+            "E7#11|D-9|G7alt|C-11|Ab69|Bb-69|D-b6|Fmaj9|Gmaj7#11|G9sus|C13sus|Bb7b9sus|D7#5#9",
+        ))
+        .unwrap();
+        assert_eq!(
+            song.progression.to_string(),
+            "E7#11|Dm9|G7alt|Cm11|G#69|A#m69|Dmb6|Fmaj9|Gmaj7#11|G9sus4|C13sus4|A#7b9sus4|D7#9#5"
+        );
     }
 
     #[test]

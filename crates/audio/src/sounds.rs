@@ -425,6 +425,32 @@ mod tests {
     }
 
     #[test]
+    fn extended_chords_stay_in_close_position_above_the_bass() {
+        let voiced = |symbol: &str| voicing(&Chord::parse(symbol).unwrap());
+        // C13: 1 3 5 b7 9 13, the 9 and the 13 within the octave above the bass.
+        assert_eq!(voiced("C13"), vec![48, 50, 52, 55, 57, 58]);
+        // C7alt: 1 3 b7 #9 b13, the #9 as Eb.
+        assert_eq!(voiced("C7alt"), vec![48, 51, 52, 56, 58]);
+        // Cmaj7#11/E: the bass E in octave 3, the other tones in the octave above it.
+        assert_eq!(voiced("Cmaj7#11/E"), vec![52, 54, 55, 59, 60]);
+    }
+
+    #[test]
+    fn every_voicing_is_one_octave_above_its_bass_with_no_repeated_note() {
+        for quality in grooph_measure::ChordQuality::ALL {
+            for bass in [None, Some(4), Some(7)] {
+                let chord = Chord { root: 0, quality, bass };
+                let notes = voicing(&chord);
+                let mut distinct = notes.clone();
+                distinct.dedup();
+                assert_eq!(distinct, notes, "{chord}: repeated notes");
+                let low = notes[0];
+                assert!(notes.iter().all(|&n| n < low + 12), "{chord}: {notes:?}");
+            }
+        }
+    }
+
+    #[test]
     fn click_patch_matches_the_sound_settings() {
         let settings = AudioSettings {
             metronome_sound: Sound::Click,
