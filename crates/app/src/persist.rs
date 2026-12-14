@@ -464,8 +464,8 @@ mod tests {
     use crate::metronome_bars::MeterBars;
     use crate::play_along::{PlayAlongSettings, TapKey};
     use crate::settings::{
-        DeviceSettings, EditorSettings, FeedbackSettings, GeneratorConfig, PlaybackSettings,
-        ViewSettings,
+        DeviceSettings, EditorSettings, FeedbackSettings, GeneratorConfig, MidiOutSettings,
+        PlaybackSettings, ViewSettings,
     };
     use crate::shell::Tab;
     use crate::{
@@ -844,13 +844,44 @@ mod tests {
             assert_eq!(dropped, [broken], "{group}");
         }
         // The groups that came after version 3, each with one of its fields.
-        const LATER_GROUPS: &[(&str, &str)] = &[("editor", "new_groove_voicing")];
+        const LATER_GROUPS: &[(&str, &str)] =
+            &[("editor", "new_groove_voicing"), ("devices", "midi_out")];
         for &(group, broken) in LATER_GROUPS {
             let raw = format!("({broken}:Unknown)");
             let raw = RawValue::from_boxed_ron(raw.into_boxed_str()).unwrap();
             let (_, dropped) = repair_field(group, &raw).unwrap_or_else(|| panic!("{group}"));
             assert_eq!(dropped, [broken], "{group}");
         }
+    }
+
+    #[test]
+    fn the_midi_out_settings_restore() {
+        // Not in version 3, so at its default in `every_setting_changed`.
+        let mut state = every_setting_changed();
+        state.devices.midi_out = MidiOutSettings {
+            port_id: Some("out-3".into()),
+            channel: 10,
+            velocity: 90,
+            latency_ms: 35.0,
+            chord_pad: false,
+        };
+        let saved = ron::to_string(&state).unwrap();
+        let (restored, backup) = restore(Some(&saved));
+        assert_eq!(restored.devices.midi_out, state.devices.midi_out);
+        assert!(backup.is_none(), "a complete state is not backed up");
+    }
+
+    #[test]
+    fn a_state_saved_before_midi_out_restores_its_defaults() {
+        // The devices of a version-5 state: no `midi_out` in them.
+        let saved = format!(
+            "(version:{PERSISTED_STATE_VERSION},devices:(latency_enabled:false,offset:0.042,midi_port_id:Some(\"port-7\"),drum_maps:{{}}))"
+        );
+        let (restored, _) = restore(Some(&saved));
+        assert_eq!(restored.devices.midi_out, MidiOutSettings::default());
+        assert_eq!(restored.devices.midi_port_id.as_deref(), Some("port-7"));
+        assert!(!restored.devices.latency_enabled);
+        assert!((restored.devices.offset - 0.042).abs() < 1e-6);
     }
 
     #[test]
