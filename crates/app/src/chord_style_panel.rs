@@ -6,7 +6,7 @@ use eframe::egui::{self, Ui};
 use grooph_measure::StrumPattern;
 
 use crate::Grooph;
-use crate::pickers::{ROW_HEIGHT, choice_grid, wide_button};
+use crate::pickers::{choice_grid, dialog_scroll_height};
 use crate::settings::{ChordSettings, STRUM_PRESETS};
 use grooph_link::MAX_STRUM_SPREAD_MS;
 
@@ -59,16 +59,16 @@ impl Grooph {
         );
         options.push((CUSTOM, "Custom pattern".to_owned()));
         let mut picked = None;
-        egui::ScrollArea::vertical().id_salt("chord_style_options").max_height(260.0).show(
-            ui,
-            |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("chord_style_options")
+            .max_height(dialog_scroll_height(ui))
+            .show(ui, |ui| {
                 for option in options {
                     if let Some(choice) = choice_grid(ui, &[option], current, 1) {
                         picked = Some(choice);
                     }
                 }
-            },
-        );
+            });
 
         let mut close = false;
         if let Some(choice) = picked {
@@ -117,10 +117,6 @@ impl Grooph {
             Err(err) => {
                 ui.colored_label(ui.visuals().error_fg_color, err.to_string());
             }
-        }
-        ui.add_space(12.0);
-        if wide_button(ui, "Done", 17.0, ROW_HEIGHT).clicked() {
-            close = true;
         }
         close
     }
