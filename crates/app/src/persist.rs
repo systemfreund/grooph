@@ -11,8 +11,8 @@
 
 use crate::metronome_bars::{MeterBars, SavedMetronome};
 use crate::settings::{
-    DeviceSettings, EditorSettings, FeedbackSettings, GeneratorConfig, PlaybackSettings,
-    ViewSettings,
+    ChordSettings, DeviceSettings, EditorSettings, FeedbackSettings, GeneratorConfig,
+    PlaybackSettings, ViewSettings,
 };
 use crate::{PERSISTED_STATE_VERSION, PersistedState, SavedDoc};
 use grooph_measure::click::ClickBars;
@@ -348,6 +348,7 @@ pub(crate) fn repair_field(name: &str, raw: &RawValue) -> Option<(Box<RawValue>,
         "feedback" => repair::<FeedbackSettings>(raw),
         "view" => repair::<ViewSettings>(raw),
         "editor" => repair::<EditorSettings>(raw),
+        "chords" => repair::<ChordSettings>(raw),
         "metronome" => repair::<SavedMetronome>(raw),
         _ => None,
     }
@@ -464,8 +465,8 @@ mod tests {
     use crate::metronome_bars::MeterBars;
     use crate::play_along::{PlayAlongSettings, TapKey};
     use crate::settings::{
-        DeviceSettings, EditorSettings, FeedbackSettings, GeneratorConfig, MidiOutSettings,
-        PlaybackSettings, ViewSettings,
+        ChordSettings, DeviceSettings, EditorSettings, FeedbackSettings, GeneratorConfig,
+        MidiOutSettings, PlaybackSettings, ViewSettings,
     };
     use crate::shell::Tab;
     use crate::{
@@ -882,6 +883,32 @@ mod tests {
         assert_eq!(restored.devices.midi_port_id.as_deref(), Some("port-7"));
         assert!(!restored.devices.latency_enabled);
         assert!((restored.devices.offset - 0.042).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_state_saved_before_chord_style_plays_the_chords_as_a_block() {
+        // Saved before the chord settings: Block, with the spread at its default.
+        let saved = format!("(version:{PERSISTED_STATE_VERSION},devices:(latency_enabled:false))");
+        let (restored, backup) = restore(Some(&saved));
+        assert!(backup.is_none());
+        assert_eq!(restored.chords, ChordSettings::default());
+        assert_eq!(restored.chords.style(), grooph_measure::ChordStyle::Block);
+    }
+
+    #[test]
+    fn the_chord_style_is_restored() {
+        let state = PersistedState {
+            chords: ChordSettings {
+                pattern: Some("q@D e@D e@U r:e e@U e@D e@U".into()),
+                spread_ms: 40,
+                custom: "e@U e@D".into(),
+            },
+            ..PersistedState::default()
+        };
+        let saved = ron::to_string(&state).unwrap();
+        let (restored, backup) = restore(Some(&saved));
+        assert!(backup.is_none());
+        assert_eq!(restored.chords, state.chords);
     }
 
     #[test]

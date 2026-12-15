@@ -5,6 +5,7 @@ use crate::documents::Document;
 use crate::{Grooph, platform};
 use eframe::egui::{Color32, Painter, Rect, Shape, Stroke, Ui, pos2, vec2};
 use grooph_link::{LinkContent, SharedLink};
+use grooph_measure::ChordStyle;
 use log::warn;
 
 /// How long "Link copied" stays visible.
@@ -68,6 +69,12 @@ impl Grooph {
             poly: self.metronome_mode().then(|| self.counter_ratio().map(|(r, _)| r)).flatten(),
             // Opens in the score tab again, whatever its staff.
             score_tab: self.document() == Document::Score,
+            // A strum is written only with its chords: a link's strum needs them.
+            chord_style: if self.chords.is_some() {
+                self.effective_chord_style()
+            } else {
+                ChordStyle::Block
+            },
             chords: self.chords.clone(),
         }
     }
