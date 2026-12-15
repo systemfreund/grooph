@@ -508,6 +508,18 @@ mod tests {
         assert_events(&events(&log.lock().unwrap()), &ons(0.2 + L, &AM));
     }
 
+    #[test]
+    fn building_a_source_leaves_the_ring_alone_until_it_renders() {
+        // The pump may be timing records a ring already holds: building a
+        // source must not change the rate it times them by.
+        let mut audio = Audio::new(BPM).unwrap();
+        audio.skip_output = true;
+        let ring = Arc::clone(&audio.shared_state.lock().unwrap().midi_ring);
+        let before = ring.rate.load(Ordering::Relaxed);
+        let _source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), 8_000);
+        assert_eq!(ring.rate.load(Ordering::Relaxed), before);
+    }
+
     use crate::{Audio, AudioSettings, MetronomeSource, PlaybackOptions, Played, PlayerState};
     use grooph_measure::chord::ChordProgression;
     use grooph_measure::click::meter_click_bar;
