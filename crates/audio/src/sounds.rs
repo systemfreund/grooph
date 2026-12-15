@@ -284,14 +284,15 @@ impl SoundType {
             | SoundType::Ghost
             | SoundType::CountInSoft
             | SoundType::CounterSoft
-            | SoundType::Chord { .. } => Level::Soft,
+            | SoundType::Chord { .. }
+            | SoundType::Stroke { .. } => Level::Soft,
         }
     }
 
     /// The patch for this hit: the voice's chosen sound at this hit's level.
     pub(crate) fn patch(self, settings: &AudioSettings) -> Patch {
         // A chord's pitches come from the progression: see `chord_patch`.
-        if let SoundType::Chord { .. } = self {
+        if let SoundType::Chord { .. } | SoundType::Stroke { .. } = self {
             return Patch::Pad { hz: Vec::new(), gain: 0.0 };
         }
         if let SoundType::Kit(hit) = self {
@@ -346,7 +347,7 @@ pub(crate) fn chord_patch(chord: &Chord) -> Patch {
 }
 
 /// Frequency of a MIDI note, A4 (69) = 440 Hz.
-fn midi_hz(note: u8) -> f32 {
+pub(crate) fn midi_hz(note: u8) -> f32 {
     440.0 * 2f32.powf((f32::from(note) - 69.0) / 12.0)
 }
 

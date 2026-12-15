@@ -44,6 +44,8 @@ pub const MIDI_LATENCY_S: f64 = 0.02;
 const KIND_NOTE_OFF: u64 = 0;
 const KIND_NOTE_ON: u64 = 1;
 const KIND_ANCHOR: u64 = 2;
+/// A note-on of an accented stroke: sent louder.
+const KIND_NOTE_ON_ACCENT: u64 = 3;
 const KIND_BITS: u32 = 2;
 const NOTE_BITS: u32 = 7;
 const SAMPLE_SHIFT: u32 = KIND_BITS + NOTE_BITS;
@@ -52,6 +54,16 @@ const SAMPLE_SHIFT: u32 = KIND_BITS + NOTE_BITS;
 pub(crate) fn note_record(on: bool, note: u8, sample: u64) -> u64 {
     let kind = if on { KIND_NOTE_ON } else { KIND_NOTE_OFF };
     kind | (u64::from(note & 0x7F) << KIND_BITS) | (sample << SAMPLE_SHIFT)
+}
+
+/// Record for an accented note-on of `note` at `sample`.
+pub(crate) fn accent_note_record(note: u8, sample: u64) -> u64 {
+    KIND_NOTE_ON_ACCENT | (u64::from(note & 0x7F) << KIND_BITS) | (sample << SAMPLE_SHIFT)
+}
+
+/// The velocity of an accented note: a quarter louder, at most 127.
+pub(crate) fn accented_velocity(velocity: u8) -> u8 {
+    (u16::from(velocity) * 5 / 4).min(127) as u8
 }
 
 /// Record that sample `sample` is the anchor.
@@ -210,9 +222,14 @@ impl ChordMidiPump {
                 continue;
             }
             let at = anchor_time + (sample as f64 - anchor_sample as f64) / rate + latency;
-            let on = kind == KIND_NOTE_ON;
+            let on = kind == KIND_NOTE_ON || kind == KIND_NOTE_ON_ACCENT;
+            let velocity = if kind == KIND_NOTE_ON_ACCENT {
+                accented_velocity(self.velocity)
+            } else {
+                self.velocity
+            };
             let bytes = if on {
-                [0x90 | self.channel, note, self.velocity]
+                [0x90 | self.channel, note, velocity]
             } else {
                 [0x80 | self.channel, note, 0]
             };
@@ -523,6 +540,8 @@ mod tests {
     use crate::{Audio, AudioSettings, MetronomeSource, PlaybackOptions, Played, PlayerState};
     use grooph_measure::chord::ChordProgression;
     use grooph_measure::click::meter_click_bar;
+    use grooph_measure::grid::DEFAULT_GRID;
+    use grooph_measure::strum::{ChordStyle, Stroke, StrokeDirection, StrumPattern};
     use grooph_measure::{Score, TimeSignature};
 
     const RATE: u32 = 48_000;
@@ -537,10 +556,21 @@ mod tests {
         RemoveChords,
     }
 
-    /// Plays `progression` over `measures` bars of 4/4 at 100 bpm for
-    /// `seconds`. The pump runs every 1024 samples on the sample clock, so
-    /// each sample is rendered exactly when it is due. Returns the MIDI log
-    /// and the rendered samples.
+    /// A playback for the tests: `progression` over `measures` bars of `ts`
+    /// at 100 bpm, for `seconds`, with `actions` at their times.
+    struct Run<'a> {
+        progression: &'a str,
+        measures: usize,
+        ts: TimeSignature,
+        seconds: f64,
+        chord_pad: bool,
+        metronome: bool,
+        count_in: bool,
+        style: ChordStyle,
+        actions: &'a [(f64, Action)],
+    }
+
+    /// Plays `progression` over 4/4 bars with block chords (see [`Run`]).
     fn play(
         progression: &str,
         measures: usize,
@@ -550,52 +580,76 @@ mod tests {
         count_in: bool,
         actions: &[(f64, Action)],
     ) -> (Vec<Sent>, Vec<f32>) {
-        let ts = TimeSignature::FOUR_FOUR;
-        let score = Score::new((0..measures).map(|_| meter_click_bar(ts)).collect());
-        let mut options = PlaybackOptions {
-            played: Played::Clicks,
-            chords: Some(ChordProgression::parse(progression).unwrap()),
+        Run {
+            progression,
+            measures,
+            ts: TimeSignature::FOUR_FOUR,
+            seconds,
             chord_pad,
+            metronome,
             count_in,
-            ..Default::default()
-        };
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let mut audio = Audio::new(BPM).unwrap();
-        audio.skip_output = true;
-        audio.set_audio_settings(AudioSettings {
-            metronome_muted: !metronome,
-            ..Default::default()
-        });
-        audio.set_playback_options(options.clone());
-        audio.set_chord_midi(Some(Box::new(Fake(Arc::clone(&log)))), 0, 100);
-        audio.update(&PlayerState::Playing, BPM, &score, 0.0);
-        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
-        let total = (seconds * f64::from(RATE)) as usize;
-        let mut samples = Vec::with_capacity(total);
-        let mut pending = actions.to_vec();
-        for n in 0..total {
-            let now = n as f64 / f64::from(RATE);
-            while pending.first().is_some_and(|&(at, _)| now >= at) {
-                match pending.remove(0).1 {
-                    Action::Stop => {
-                        audio.update(&PlayerState::Stopped, BPM, &score, now);
-                    }
-                    Action::RemoveChords => {
-                        options.chords = None;
-                        audio.set_playback_options(options.clone());
-                        audio.update(&PlayerState::Playing, BPM, &score, now);
+            style: ChordStyle::Block,
+            actions,
+        }
+        .go()
+    }
+
+    impl Run<'_> {
+        /// Plays the run. The pump runs every 1024 samples on the sample
+        /// clock, so each sample is rendered exactly when it is due. Returns
+        /// the MIDI log and the rendered samples.
+        fn go(&self) -> (Vec<Sent>, Vec<f32>) {
+            let Run { progression, measures, ts, seconds, chord_pad, metronome, count_in, .. } =
+                *self;
+            let actions = self.actions;
+            let score = Score::new((0..measures).map(|_| meter_click_bar(ts)).collect());
+            let mut options = PlaybackOptions {
+                played: Played::Clicks,
+                chords: Some(ChordProgression::parse(progression).unwrap()),
+                chord_pad,
+                count_in,
+                chord_style: self.style.clone(),
+                ..Default::default()
+            };
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let mut audio = Audio::new(BPM).unwrap();
+            audio.skip_output = true;
+            audio.set_audio_settings(AudioSettings {
+                metronome_muted: !metronome,
+                ..Default::default()
+            });
+            audio.set_playback_options(options.clone());
+            audio.set_chord_midi(Some(Box::new(Fake(Arc::clone(&log)))), 0, 100);
+            audio.update(&PlayerState::Playing, BPM, &score, 0.0);
+            let mut source =
+                MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
+            let total = (seconds * f64::from(RATE)) as usize;
+            let mut samples = Vec::with_capacity(total);
+            let mut pending = actions.to_vec();
+            for n in 0..total {
+                let now = n as f64 / f64::from(RATE);
+                while pending.first().is_some_and(|&(at, _)| now >= at) {
+                    match pending.remove(0).1 {
+                        Action::Stop => {
+                            audio.update(&PlayerState::Stopped, BPM, &score, now);
+                        }
+                        Action::RemoveChords => {
+                            options.chords = None;
+                            audio.set_playback_options(options.clone());
+                            audio.update(&PlayerState::Playing, BPM, &score, now);
+                        }
                     }
                 }
+                samples.push(source.next().unwrap());
+                // Read the anchors just after the sample they mark is rendered.
+                if n % 1024 == 0 {
+                    audio.pump_chord_midi(now);
+                }
             }
-            samples.push(source.next().unwrap());
-            // Read the anchors just after the sample they mark is rendered.
-            if n % 1024 == 0 {
-                audio.pump_chord_midi(now);
-            }
+            audio.pump_chord_midi(total as f64 / f64::from(RATE));
+            let sent = std::mem::take(&mut *log.lock().unwrap());
+            (sent, samples)
         }
-        audio.pump_chord_midi(total as f64 / f64::from(RATE));
-        let sent = std::mem::take(&mut *log.lock().unwrap());
-        (sent, samples)
     }
 
     /// The note events of a log: (time, note-on?, note).
@@ -760,5 +814,220 @@ mod tests {
         let ev = events(&sent);
         assert!(ev.iter().all(|(t, _, _)| *t >= 2.4), "{:?}", shown(&ev));
         assert_events(&ev, &ons(2.4 + L, &AM));
+    }
+
+    // Strumming. The expectations follow the rule: a stroke ends the notes of
+    // the stroke before it, then sounds its own notes `spread` apart.
+
+    /// Seconds between the notes of a stroke in these tests.
+    const SPREAD: f64 = 0.02;
+
+    /// The folk pattern `down-q down-e up-e rest-e up-e down-e up-e` in a 4/4
+    /// bar. The rest is no stroke; the first stroke is accented.
+    fn folk() -> StrumPattern {
+        let q = DEFAULT_GRID.ticks_per_beat(&TimeSignature::FOUR_FOUR);
+        assert_eq!(q % 2, 0, "the tests need an even quarter");
+        let e = q / 2;
+        let stroke = |offset_ticks, direction, accent| Stroke { offset_ticks, direction, accent };
+        let (down, up) = (StrokeDirection::Down, StrokeDirection::Up);
+        StrumPattern::new(
+            4 * q,
+            vec![
+                stroke(0, down, true),
+                stroke(2 * e, down, false),
+                stroke(3 * e, up, false),
+                stroke(5 * e, up, false),
+                stroke(6 * e, down, false),
+                stroke(7 * e, up, false),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// A folk-strummed run of `progression`, spread 20 ms.
+    fn folk_run(progression: &str, measures: usize, ts: TimeSignature, seconds: f64) -> Run<'_> {
+        Run {
+            progression,
+            measures,
+            ts,
+            seconds,
+            chord_pad: true,
+            metronome: false,
+            count_in: false,
+            style: ChordStyle::Strum { pattern: folk(), spread_ms: 20 },
+            actions: &[],
+        }
+    }
+
+    /// The events of strokes, each `(start, notes in the order they sound)`:
+    /// the notes of the stroke before end at `start`, in their order; then the
+    /// stroke's notes sound `spread` apart.
+    fn stroke_events(strokes: &[(f64, &[u8])], spread: f64) -> Vec<(f64, bool, u8)> {
+        let mut out = Vec::new();
+        let mut held: Vec<u8> = Vec::new();
+        for &(start, notes) in strokes {
+            for note in held.drain(..) {
+                out.push((start + L, false, note));
+            }
+            for (k, &note) in notes.iter().enumerate() {
+                out.push((start + k as f64 * spread + L, true, note));
+                held.push(note);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_folk_pattern_strums_am_then_f_at_100_bpm() {
+        let (sent, _) = folk_run("Am|F", 2, TimeSignature::FOUR_FOUR, 5.0).go();
+        let am: &[u8] = &[57, 60, 64];
+        let am_up: &[u8] = &[64, 60, 57];
+        let f: &[u8] = &[53, 57, 60];
+        let f_up: &[u8] = &[60, 57, 53];
+        // Strokes at the pattern's offsets, a quarter being 0.6 s; the second
+        // bar starts at 2.4 s and the progression wraps at 4.8 s.
+        let strokes: [(f64, &[u8]); 13] = [
+            (0.0, am),
+            (0.6, am),
+            (0.9, am_up),
+            (1.5, am_up),
+            (1.8, am),
+            (2.1, am_up),
+            (2.4, f),
+            (3.0, f),
+            (3.3, f_up),
+            (3.9, f_up),
+            (4.2, f),
+            (4.5, f_up),
+            (4.8, am),
+        ];
+        assert_events(&events(&sent), &stroke_events(&strokes, SPREAD));
+    }
+
+    #[test]
+    fn an_accented_stroke_is_louder_in_midi() {
+        let (sent, _) = folk_run("Am|F", 1, TimeSignature::FOUR_FOUR, 1.0).go();
+        let velocity = |at: f64, note: u8| {
+            sent.iter().find_map(|s| match s {
+                Sent::At(t, b) if (t - at).abs() < 0.002 && b[0] & 0xF0 == 0x90 && b[1] == note => {
+                    Some(b[2])
+                }
+                _ => None,
+            })
+        };
+        // The pattern's first stroke is accented (100 * 5/4); the second is not.
+        assert_eq!(velocity(L, 57), Some(125));
+        assert_eq!(velocity(0.6 + L, 57), Some(100));
+    }
+
+    #[test]
+    fn a_chord_change_mid_bar_is_taken_by_the_strokes_after_it() {
+        let q = DEFAULT_GRID.ticks_per_beat(&TimeSignature::FOUR_FOUR);
+        let down = |i: u32| Stroke {
+            offset_ticks: i * q,
+            direction: StrokeDirection::Down,
+            accent: false,
+        };
+        let pattern = StrumPattern::new(4 * q, (0..4).map(down).collect()).unwrap();
+        let mut run = folk_run("Am F|C G", 2, TimeSignature::FOUR_FOUR, 4.7);
+        run.style = ChordStyle::Strum { pattern, spread_ms: 20 };
+        let (sent, _) = run.go();
+        let am: &[u8] = &[57, 60, 64];
+        let f: &[u8] = &[53, 57, 60];
+        let c: &[u8] = &[48, 52, 55];
+        let g: &[u8] = &[55, 59, 62];
+        // Quarter strokes: Am then F in the first bar, C then G in the second.
+        let strokes: [(f64, &[u8]); 8] =
+            [(0.0, am), (0.6, am), (1.2, f), (1.8, f), (2.4, c), (3.0, c), (3.6, g), (4.2, g)];
+        assert_events(&events(&sent), &stroke_events(&strokes, SPREAD));
+    }
+
+    #[test]
+    fn a_pattern_longer_than_the_measure_is_cut_at_its_end() {
+        // In 3/4 (1.8 s a bar) the folk pattern's last two strokes are past the bar.
+        let (sent, _) = folk_run("Am|F", 2, TimeSignature::THREE_FOUR, 3.7).go();
+        let am: &[u8] = &[57, 60, 64];
+        let am_up: &[u8] = &[64, 60, 57];
+        let f: &[u8] = &[53, 57, 60];
+        let f_up: &[u8] = &[60, 57, 53];
+        let strokes: [(f64, &[u8]); 9] = [
+            (0.0, am),
+            (0.6, am),
+            (0.9, am_up),
+            (1.5, am_up),
+            (1.8, f),
+            (2.4, f),
+            (2.7, f_up),
+            (3.3, f_up),
+            (3.6, am),
+        ];
+        assert_events(&events(&sent), &stroke_events(&strokes, SPREAD));
+    }
+
+    #[test]
+    fn stopping_mid_stroke_drops_the_notes_not_yet_sounded() {
+        let run = Run {
+            actions: &[(0.61, Action::Stop)],
+            ..folk_run("Am|F", 2, TimeSignature::FOUR_FOUR, 1.5)
+        };
+        let (sent, _) = run.go();
+        let ev = events(&sent);
+        // The second stroke's first note sounds; its 20 ms and 40 ms notes do not.
+        let ons: Vec<u8> = ev.iter().filter(|e| e.1).map(|e| e.2).collect();
+        assert_eq!(ons, vec![57, 60, 64, 57]);
+        let mut sounding = [false; 128];
+        for (_, on, n) in &ev {
+            sounding[usize::from(*n)] = *on;
+        }
+        assert!(sounding.iter().all(|s| !s), "stuck notes: {:?}", shown(&ev));
+    }
+
+    #[test]
+    fn chord_pad_off_silences_the_strummed_pad_only() {
+        let (on_sent, heard) = folk_run("Am|F", 2, TimeSignature::FOUR_FOUR, 2.0).go();
+        let off = Run { chord_pad: false, ..folk_run("Am|F", 2, TimeSignature::FOUR_FOUR, 2.0) };
+        let (off_sent, silent) = off.go();
+        assert!(heard.iter().any(|s| s.abs() > 0.01));
+        assert!(silent.iter().all(|s| *s == 0.0));
+        assert_eq!(events(&on_sent), events(&off_sent));
+        assert!(!events(&off_sent).is_empty());
+    }
+
+    #[test]
+    fn no_stroke_is_sent_during_the_count_in() {
+        let run = Run { count_in: true, ..folk_run("Am|F", 2, TimeSignature::FOUR_FOUR, 2.9) };
+        let (sent, _) = run.go();
+        let am: &[u8] = &[57, 60, 64];
+        // The first stroke is the first bar's, after the count-in's 2.4 s.
+        assert_events(&events(&sent), &stroke_events(&[(2.4, am)], SPREAD));
+    }
+
+    #[test]
+    fn removing_the_chords_mid_strum_ends_the_notes() {
+        let run = Run {
+            actions: &[(0.7, Action::RemoveChords)],
+            ..folk_run("Am|F", 2, TimeSignature::FOUR_FOUR, 3.0)
+        };
+        let (sent, _) = run.go();
+        let ev = events(&sent);
+        let mut sounding = [false; 128];
+        for (_, on, n) in &ev {
+            sounding[usize::from(*n)] = *on;
+        }
+        assert!(sounding.iter().all(|s| !s), "stuck notes: {:?}", shown(&ev));
+        assert!(ev.iter().all(|(t, on, _)| !on || *t < 0.7 + L + 0.05), "{:?}", shown(&ev));
+    }
+
+    /// Writes the folk pattern over Am|F|C|G, as the pad sounds it, to the file
+    /// named by `GROOPH_WAV`. Run by hand:
+    /// `GROOPH_WAV=/tmp/x.wav cargo test -p grooph-audio -- --ignored render_folk_wav`.
+    #[test]
+    #[ignore = "writes a file; run by hand"]
+    fn render_folk_wav() {
+        let path = std::env::var("GROOPH_WAV").expect("set GROOPH_WAV to the file to write");
+        let (_, samples) = folk_run("Am|F|C|G", 4, TimeSignature::FOUR_FOUR, 9.8).go();
+        let pcm: Vec<i16> =
+            samples.iter().map(|s| (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16).collect();
+        std::fs::write(path, crate::wav::encode_pcm16(RATE, 1, &pcm)).unwrap();
     }
 }

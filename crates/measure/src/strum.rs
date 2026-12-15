@@ -383,6 +383,35 @@ mod tests {
         assert_eq!(StrumPattern::parse(&p.to_string()), Ok(p));
     }
 
+    /// Y's checks of `new`, on thirty-second-grid ticks: a bar, strokes
+    /// inside it in increasing order.
+    #[test]
+    fn a_pattern_keeps_its_strokes_and_bar() {
+        let beat = beat();
+        let s = |offset_ticks| Stroke { offset_ticks, direction: Down, accent: false };
+        let p = StrumPattern::new(4 * beat, vec![s(0), s(beat / 2)]).unwrap();
+        assert_eq!(p.bar_ticks(), 4 * beat);
+        assert_eq!(p.strokes(), &[s(0), s(beat / 2)]);
+    }
+
+    #[test]
+    fn invalid_patterns_are_refused() {
+        let beat = beat();
+        let s = |offset_ticks| Stroke { offset_ticks, direction: Down, accent: false };
+        let bar = 4 * beat;
+        assert_eq!(StrumPattern::new(0, vec![s(0)]), Err(StrumError::EmptyBar));
+        assert_eq!(StrumPattern::new(bar, vec![]), Err(StrumError::NoStrokes));
+        assert_eq!(
+            StrumPattern::new(bar, vec![s(bar)]),
+            Err(StrumError::StrokeOutsideBar { offset_ticks: bar })
+        );
+        assert_eq!(
+            StrumPattern::new(bar, vec![s(beat), s(beat)]),
+            Err(StrumError::StrokesOutOfOrder)
+        );
+        assert_eq!(StrumPattern::new(bar, vec![s(beat), s(0)]), Err(StrumError::StrokesOutOfOrder));
+    }
+
     #[test]
     fn chord_style_defaults_to_block() {
         assert_eq!(ChordStyle::default(), ChordStyle::Block);

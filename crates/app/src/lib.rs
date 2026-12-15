@@ -625,6 +625,7 @@ impl Grooph {
             click: self.played_click_bars(),
             chords: self.chords.clone(),
             chord_pad: self.playback_ctl.devices.midi_out.chord_pad,
+            chord_style: self.effective_chord_style(),
             // The metronome plays its click bar and counter rhythm alone.
             played: if self.metronome_mode() {
                 Played::Clicks
