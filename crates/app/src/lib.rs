@@ -2240,6 +2240,33 @@ mod tests {
     }
 
     #[test]
+    fn a_strum_reaches_the_playback_options_from_a_link_or_a_picked_preset() {
+        use super::Grooph;
+        use grooph_measure::ChordStyle;
+
+        let cc = crate::test_support::creation_context(eframe::egui::Context::default());
+        let mut app = Grooph::new(&cc);
+        assert_eq!(app.playback_options().chord_style, ChordStyle::Block);
+        app.open_link(
+            grooph_link::parse_query("v=2&ts=4/4&chords=Am|F&strum=q@D+e@U").unwrap().unwrap(),
+        );
+        assert!(matches!(app.playback_options().chord_style, ChordStyle::Strum { .. }));
+        // A link without a strum drops the session's strum.
+        app.open_link(grooph_link::parse_query("v=2&ts=4/4&chords=Am|F").unwrap().unwrap());
+        assert_eq!(app.playback_options().chord_style, ChordStyle::Block);
+        // A picked preset is the saved style: it reaches the options too.
+        app.playback_ctl.chords.pattern = Some("q@D e@D q@U e@D".into());
+        app.playback_ctl.chords.spread_ms = 20;
+        assert_eq!(
+            app.playback_options().chord_style,
+            ChordStyle::Strum {
+                pattern: grooph_measure::StrumPattern::parse("q@D e@D q@U e@D").unwrap(),
+                spread_ms: 20,
+            }
+        );
+    }
+
+    #[test]
     fn a_link_holds_its_chord_progression_for_the_share_link() {
         use super::Grooph;
 
