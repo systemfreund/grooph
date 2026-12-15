@@ -26,7 +26,6 @@ use grooph_measure::{BarRange, Instrument, Score};
 use grooph_midi::TimedMidiSink;
 use log::{debug, error, info, trace, warn};
 use midi_out::{ChordMidi, MidiRing};
-use rodio::Source;
 use rodio::source::Function as RodioFunction;
 use schedule::{Schedule, SoundType};
 use serde::{Deserialize, Serialize};
@@ -763,7 +762,7 @@ impl Audio {
 
     /// Send the chord notes as MIDI to `sink` (None: no MIDI) on `channel`
     /// (0-15) at `velocity`. A note goes out at the time its chord sounds,
-    /// see [`MIDI_LATENCY_S`] for the latency it is sent ahead by. A sink
+    /// sent ahead by the output's latency (see the `midi_out` module). A sink
     /// that is replaced or removed is silenced: its sounding notes end.
     pub fn set_chord_midi(
         &mut self,
@@ -794,10 +793,11 @@ impl Audio {
         shared.is_dirty = true;
     }
 
-    /// The delay from a sample's render to its sound (s), for the chord MIDI
-    /// times. Defaults to [`MIDI_LATENCY_S`]; set it to the output's buffer.
-    pub fn set_midi_latency(&mut self, seconds: f64) {
-        self.midi_ring.set_latency(seconds);
+    /// A correction (s) added to every chord MIDI time, for a synth that
+    /// sounds later or earlier than the output says. Defaults to 0: the native
+    /// output times its notes by when its buffer plays.
+    pub fn set_midi_trim(&mut self, seconds: f64) {
+        self.midi_ring.set_trim(seconds);
     }
 
     /// Send the chord MIDI that is due, at app-clock time `now`. Only a sink
@@ -972,6 +972,9 @@ struct MetronomeSource {
     /// The chord MIDI ring, and whether chord notes go out as MIDI.
     midi_ring: Arc<MidiRing>,
     midi_on: bool,
+    /// The sample the buffer being rendered starts at, and the time it plays
+    /// (app clock), when the output says so: see [`MetronomeSource::buffer_playout`].
+    playout: Option<(u64, f64)>,
     /// The notes of the chord sounding as MIDI, for their note-offs.
     held: [u8; MAX_HELD],
     held_len: usize,
@@ -982,9 +985,16 @@ struct MetronomeSource {
 }
 
 impl MetronomeSource {
-    #[cfg(all(not(target_arch = "wasm32"), feature = "playback"))]
-    fn new(shared: Arc<Mutex<PlaybackState>>) -> Self {
-        Self::with_sample_rate(shared, device_sample_rate())
+    /// Tells the source that the buffer it renders next, from its first
+    /// sample, plays at `playout` on the app clock. Its chord MIDI anchors
+    /// then carry exact times. Called by the output's callback, before it
+    /// asks for the buffer's frames.
+    #[cfg_attr(
+        not(all(not(target_arch = "wasm32"), feature = "playback")),
+        allow(dead_code, reason = "only the native output has playout times")
+    )]
+    pub(crate) fn buffer_playout(&mut self, playout: f64) {
+        self.playout = Some((self.samples_processed as u64, playout));
     }
 
     #[cfg_attr(
@@ -1023,6 +1033,7 @@ impl MetronomeSource {
             rendered: Arc::default(),
             midi_ring,
             midi_on,
+            playout: None,
             held: [0; MAX_HELD],
             held_len: 0,
             #[cfg(test)]
@@ -1081,9 +1092,6 @@ impl MetronomeSource {
             self.starts = shared_state.starts;
 
             self.player_state = shared_state.playing_state.clone();
-            if shared_state.midi_on && !self.midi_on {
-                self.midi_ring.push(midi_out::anchor_record(self.samples_processed as u64));
-            }
             self.midi_on = shared_state.midi_on;
             // Only reference counts change: the UI keeps the old plan alive
             // and frees it, see `Audio::drop_released_plans`.
@@ -1176,11 +1184,13 @@ impl Iterator for MetronomeSource {
         // and a built source must not change the ring the pump is reading.
         if self.samples_processed == 0 {
             self.midi_ring.set_rate(self.sample_rate);
-            if self.midi_on {
-                self.midi_ring.push(midi_out::anchor_record(0));
-            }
         }
         self.update_local_state();
+        // An anchor for the sample about to render, before its notes, so that
+        // a note on this sample is timed from it.
+        if self.midi_on && self.samples_processed.is_multiple_of(midi_out::ANCHOR_EVERY) {
+            self.push_anchor();
+        }
         self.update_shared_state();
         // Playback stopped or the score has no chords any more: no note stays on.
         if self.held_len > 0
@@ -1233,49 +1243,28 @@ impl Iterator for MetronomeSource {
         if self.samples_processed.is_multiple_of(1024) {
             self.rendered.store(self.samples_processed as u64, Ordering::Relaxed);
         }
-        if self.midi_on && self.samples_processed.is_multiple_of(midi_out::ANCHOR_EVERY) {
-            self.midi_ring.push(midi_out::anchor_record(self.samples_processed as u64));
-        }
         Some(self.voices.next_sample())
     }
 }
 
-impl Source for MetronomeSource {
-    fn current_span_len(&self) -> Option<usize> {
-        None // Infinite
-    }
-
-    fn channels(&self) -> rodio::ChannelCount {
-        rodio::ChannelCount::MIN
-    }
-
-    fn sample_rate(&self) -> rodio::SampleRate {
-        rodio_rate(self.sample_rate)
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        None
+impl MetronomeSource {
+    /// Writes the anchor of the sample about to render: its playout time when
+    /// the buffer has one, else a plain anchor the pump times by its read.
+    fn push_anchor(&self) {
+        let sample = self.samples_processed as u64;
+        match self.playout {
+            Some((base, time)) if sample >= base => {
+                let at = time + (sample - base) as f64 / self.sample_rate as f64;
+                self.midi_ring.push_playout(sample, at);
+            }
+            _ => self.midi_ring.push(midi_out::anchor_record(sample)),
+        }
     }
 }
 
 /// `rate` as rodio takes it; a device never reports 0 Hz.
 pub(crate) fn rodio_rate(rate: u32) -> rodio::SampleRate {
     rodio::SampleRate::new(rate).unwrap_or(rodio::SampleRate::MIN)
-}
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "playback"))]
-fn device_sample_rate() -> u32 {
-    use rodio::cpal::traits::{DeviceTrait, HostTrait};
-    let host = rodio::cpal::default_host();
-    if let Some(dev) = host.default_output_device()
-        && let Ok(cfg) = dev.default_output_config()
-    {
-        debug!("Using default output device sample rate: {}", cfg.sample_rate());
-        return cfg.sample_rate();
-    }
-    // fallback
-    info!("Failed to get default output device config, falling back to default sample rate");
-    48000
 }
 
 #[cfg(test)]
@@ -1484,6 +1473,36 @@ mod tests {
         assert_eq!(rendered.load(Ordering::Relaxed), 0);
         source.next();
         assert_eq!(rendered.load(Ordering::Relaxed), 1024);
+    }
+
+    #[test]
+    fn a_buffer_with_a_playout_time_gives_its_anchors_exact_times() {
+        // 500 samples go by before the output says when its buffer plays
+        // (7 s); the anchor at sample 1024 is then 524 samples into it.
+        let audio = Audio::new(120).unwrap();
+        audio.shared_state.lock().unwrap().midi_on = true;
+        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), 48_000);
+        let ring = Arc::clone(&audio.shared_state.lock().unwrap().midi_ring);
+        for _ in 0..500 {
+            source.next();
+        }
+        source.buffer_playout(7.0);
+        for _ in 0..1024 {
+            source.next();
+        }
+        assert_eq!(ring.playout_anchors(), vec![(1024, 7.0 + 524.0 / 48_000.0)]);
+    }
+
+    #[test]
+    fn a_source_without_playout_times_writes_estimated_anchors_only() {
+        let audio = Audio::new(120).unwrap();
+        audio.shared_state.lock().unwrap().midi_on = true;
+        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), 48_000);
+        let ring = Arc::clone(&audio.shared_state.lock().unwrap().midi_ring);
+        for _ in 0..2048 {
+            source.next();
+        }
+        assert!(ring.playout_anchors().is_empty());
     }
 
     #[test]

@@ -7,17 +7,27 @@
 //!
 //! # Timing
 //!
-//! The pump keeps an anchor `(sample, t)`, `t` being the app clock when a
-//! drain first read an anchor. A note at sample `n` is sent for
-//! `t + (n - sample) / rate + latency`. A drain takes a new anchor only when
-//! its clock is more than a block away from the time the kept anchor predicts:
-//! the drains between take the kept one, so their notes stay in order. The
-//! output renders a block of samples in one go, so `n - sample` places a note
-//! inside the block. The error is the pump's read delay (about a millisecond
-//! natively) and the latency:
-//! [`MIDI_LATENCY_S`] is the delay from a sample's render to its sound, an
-//! assumed audio buffer. Set the real one with [`crate::Audio::set_midi_latency`];
-//! the click and the chord then sound together, as the synth hears them.
+//! The pump keeps an anchor `(sample, t)`: the app-clock time `t` at which
+//! `sample` sounds. A note at sample `n` is sent for `t + (n - sample) / rate`
+//! plus the anchor's lead and the user's trim.
+//!
+//! Two kinds of anchor set `t`:
+//!
+//! - A *playout* anchor, written by an output that knows when its buffer
+//!   plays (natively, from cpal's timestamps). Its `t` is that playout time,
+//!   so its lead is 0.
+//! - An *estimated* anchor, the time a drain read the ring (on the web). The
+//!   read is not the sound: its lead is [`MIDI_LATENCY_S`], an assumed audio
+//!   buffer. A drain takes a new estimated anchor only when its clock is more
+//!   than a block away from the time the kept anchor predicts, so the drains
+//!   between keep the anchor and their notes stay in order.
+//!
+//! Anchors and notes are read in the order they were written, so a note goes
+//! by the latest anchor before it. The trim ([`crate::Audio::set_midi_trim`])
+//! is the user's correction for the output's delay, and defaults to 0.
+//!
+//! The audio thread never allocates or blocks here: it writes a preallocated
+//! ring of atomics. A full ring drops the record and counts it.
 //!
 //! The audio thread never allocates or blocks here: it writes a preallocated
 //! ring of atomics. A full ring drops the record and counts it.
@@ -37,13 +47,16 @@ const CAPACITY: usize = 1024;
 /// Samples between anchors.
 pub(crate) const ANCHOR_EVERY: usize = 1024;
 
-/// Latency assumed from a sample's render to its sound (s): a typical
-/// audio buffer. [`crate::Audio::set_midi_latency`] replaces it.
+/// Lead of an estimated anchor (s): the delay from a sample's render to its
+/// sound, a typical audio buffer. A playout anchor has no lead.
 pub const MIDI_LATENCY_S: f64 = 0.02;
 
 const KIND_NOTE_OFF: u64 = 0;
 const KIND_NOTE_ON: u64 = 1;
 const KIND_ANCHOR: u64 = 2;
+/// A playout anchor: the record is followed by one raw record, the playout
+/// time of the sample as `f64` bits.
+const KIND_PLAYOUT: u64 = 3;
 const KIND_BITS: u32 = 2;
 const NOTE_BITS: u32 = 7;
 const SAMPLE_SHIFT: u32 = KIND_BITS + NOTE_BITS;
@@ -54,9 +67,26 @@ pub(crate) fn note_record(on: bool, note: u8, sample: u64) -> u64 {
     kind | (u64::from(note & 0x7F) << KIND_BITS) | (sample << SAMPLE_SHIFT)
 }
 
-/// Record that sample `sample` is the anchor.
+/// Record that sample `sample` is the anchor, its time estimated by the pump.
 pub(crate) fn anchor_record(sample: u64) -> u64 {
     KIND_ANCHOR | (sample << SAMPLE_SHIFT)
+}
+
+/// Record that sample `sample` is a playout anchor. The playout time follows
+/// it, see [`MidiRing::push_playout`].
+fn playout_record(sample: u64) -> u64 {
+    KIND_PLAYOUT | (sample << SAMPLE_SHIFT)
+}
+
+/// Where the pump times notes from: the app-clock time of a sample.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Anchor {
+    /// The sample the time is for.
+    sample: u64,
+    /// The app-clock time at which `sample` sounds, before the lead.
+    time: f64,
+    /// Added to every note time the anchor gives, in seconds.
+    lead: f64,
 }
 
 /// `(kind, note, sample)` of a record.
@@ -64,12 +94,6 @@ fn decode(record: u64) -> (u64, u8, u64) {
     let kind = record & ((1 << KIND_BITS) - 1);
     let note = ((record >> KIND_BITS) & ((1 << NOTE_BITS) - 1)) as u8;
     (kind, note, record >> SAMPLE_SHIFT)
-}
-
-/// The sample of an anchor record; `None` for a note.
-fn anchor_sample(record: u64) -> Option<u64> {
-    let (kind, _, sample) = decode(record);
-    (kind == KIND_ANCHOR).then_some(sample)
 }
 
 /// Single-producer, single-consumer ring of records: the audio thread writes,
@@ -84,8 +108,8 @@ pub(crate) struct MidiRing {
     dropped: AtomicU64,
     /// Sample rate of the output, set by the source that writes.
     rate: AtomicU32,
-    /// Latency estimate in seconds, as `f64` bits.
-    latency: AtomicU64,
+    /// The user's trim in seconds, as `f64` bits: added to every note time.
+    trim: AtomicU64,
     /// The pump should silence the notes it has sounded (set by the UI when
     /// playback stops or the sink changes).
     silence: AtomicBool,
@@ -99,7 +123,7 @@ impl MidiRing {
             tail: AtomicUsize::new(0),
             dropped: AtomicU64::new(0),
             rate: AtomicU32::new(48_000),
-            latency: AtomicU64::new(MIDI_LATENCY_S.to_bits()),
+            trim: AtomicU64::new(0.0_f64.to_bits()),
             silence: AtomicBool::new(false),
         }
     }
@@ -114,6 +138,20 @@ impl MidiRing {
         }
         self.slots[head % CAPACITY].store(record, Ordering::Relaxed);
         self.head.store(head.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Write a playout anchor: sample `sample` sounds at `time`. Both records
+    /// go in together or not at all, so the pump never reads half of one.
+    pub(crate) fn push_playout(&self, sample: u64, time: f64) {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) + 2 > CAPACITY {
+            self.dropped.fetch_add(2, Ordering::Relaxed);
+            return;
+        }
+        self.slots[head % CAPACITY].store(playout_record(sample), Ordering::Relaxed);
+        self.slots[head.wrapping_add(1) % CAPACITY].store(time.to_bits(), Ordering::Relaxed);
+        self.head.store(head.wrapping_add(2), Ordering::Release);
     }
 
     /// Read the oldest record, if any.
@@ -132,18 +170,40 @@ impl MidiRing {
         self.rate.store(rate.max(1), Ordering::Relaxed);
     }
 
-    pub(crate) fn set_latency(&self, seconds: f64) {
-        self.latency.store(seconds.max(0.0).to_bits(), Ordering::Relaxed);
+    /// Sets the trim; a negative trim is taken as 0.
+    pub(crate) fn set_trim(&self, seconds: f64) {
+        self.trim.store(seconds.max(0.0).to_bits(), Ordering::Relaxed);
     }
 
-    fn latency(&self) -> f64 {
-        f64::from_bits(self.latency.load(Ordering::Relaxed))
+    fn trim(&self) -> f64 {
+        f64::from_bits(self.trim.load(Ordering::Relaxed))
     }
 
     /// Dropped records so far.
     #[cfg(test)]
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Reads every record, returning the playout anchors `(sample, time)`.
+    #[cfg(test)]
+    pub(crate) fn playout_anchors(&self) -> Vec<(u64, f64)> {
+        let mut anchors = Vec::new();
+        let mut records = Vec::new();
+        while let Some(record) = self.pop() {
+            records.push(record);
+        }
+        let mut i = 0;
+        while let Some(&record) = records.get(i) {
+            let (kind, _, sample) = decode(record);
+            if kind == KIND_PLAYOUT {
+                anchors.push((sample, f64::from_bits(records[i + 1])));
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        anchors
     }
 }
 
@@ -153,8 +213,8 @@ pub(crate) struct ChordMidiPump {
     sink: Box<dyn TimedMidiSink>,
     channel: u8,
     velocity: u8,
-    /// The anchor the drains time by: its sample and the app clock then.
-    anchor: Option<(u64, f64)>,
+    /// The anchor the notes are timed by, the latest one read.
+    anchor: Option<Anchor>,
     /// Notes this pump has sent a note-on for and no note-off yet.
     sounding: [bool; 128],
     /// The records of the drain in progress, kept to reuse the buffer.
@@ -183,57 +243,74 @@ impl ChordMidiPump {
     }
 
     /// Send what the audio thread has written, given the app clock `now`.
+    /// Records are handled in the order they were written, so each note is
+    /// timed by the anchor before it.
     pub(crate) fn drain(&mut self, now: f64) {
         if self.ring.silence.swap(false, Ordering::Relaxed) {
             self.silence(now);
         }
-        let latency = self.ring.latency();
+        let trim = self.ring.trim();
         let rate = f64::from(self.ring.rate.load(Ordering::Relaxed));
         self.batch.clear();
         while let Some(record) = self.ring.pop() {
             self.batch.push(record);
         }
-        // Every anchor of a drain is read at `now`, so only the first one of
-        // the drain may set the time: a time per anchor would send the notes
-        // between two of them out of order.
-        if let Some(sample) = self.batch.iter().find_map(|&record| anchor_sample(record)) {
-            self.anchor = Some(self.reanchor(sample, now, rate));
-        }
-        // Notes before the first anchor have no time yet; a source always
-        // writes an anchor first.
-        let Some((anchor_sample, anchor_time)) = self.anchor else {
-            return;
-        };
-        for &record in &self.batch {
+        // The estimated anchors of a drain are all read at `now`, so only the
+        // first of them may set the time: a time per anchor would send the
+        // notes between two of them out of order.
+        let mut estimated = false;
+        let mut i = 0;
+        while let Some(&record) = self.batch.get(i) {
+            i += 1;
             let (kind, note, sample) = decode(record);
-            if kind == KIND_ANCHOR {
-                continue;
+            match kind {
+                KIND_ANCHOR => {
+                    if !estimated {
+                        estimated = true;
+                        self.anchor = Some(self.reanchor(sample, now, rate));
+                    }
+                }
+                KIND_PLAYOUT => {
+                    // The playout time is the raw record that follows.
+                    let Some(&time) = self.batch.get(i) else { break };
+                    i += 1;
+                    self.anchor = Some(Anchor { sample, time: f64::from_bits(time), lead: 0.0 });
+                }
+                _ => {
+                    // Notes before the first anchor have no time yet; a source
+                    // always writes an anchor first.
+                    let Some(anchor) = self.anchor else { continue };
+                    let at = anchor.time
+                        + (sample as f64 - anchor.sample as f64) / rate
+                        + anchor.lead
+                        + trim;
+                    let on = kind == KIND_NOTE_ON;
+                    let bytes = if on {
+                        [0x90 | self.channel, note, self.velocity]
+                    } else {
+                        [0x80 | self.channel, note, 0]
+                    };
+                    self.sink.send_at(at, &bytes);
+                    self.sounding[usize::from(note)] = on;
+                }
             }
-            let at = anchor_time + (sample as f64 - anchor_sample as f64) / rate + latency;
-            let on = kind == KIND_NOTE_ON;
-            let bytes = if on {
-                [0x90 | self.channel, note, self.velocity]
-            } else {
-                [0x80 | self.channel, note, 0]
-            };
-            self.sink.send_at(at, &bytes);
-            self.sounding[usize::from(note)] = on;
         }
     }
 
     /// The anchor to time by after `sample` is read at `now`: the current one,
     /// unless `now` is more than a block away from the time it predicts for
-    /// `sample`. A block of drift is the most a read can be off by.
-    fn reanchor(&self, sample: u64, now: f64, rate: f64) -> (u64, f64) {
+    /// `sample`. A block of drift is the most a read can be off by. A new
+    /// anchor takes the read as its time, with the estimated lead.
+    fn reanchor(&self, sample: u64, now: f64, rate: f64) -> Anchor {
         let block = ANCHOR_EVERY as f64 / rate;
         match self.anchor {
-            Some((anchor_sample, anchor_time))
-                if (now - (anchor_time + (sample as f64 - anchor_sample as f64) / rate)).abs()
+            Some(anchor)
+                if (now - (anchor.time + (sample as f64 - anchor.sample as f64) / rate)).abs()
                     <= block =>
             {
-                (anchor_sample, anchor_time)
+                anchor
             }
-            _ => (sample, now),
+            _ => Anchor { sample, time: now, lead: MIDI_LATENCY_S },
         }
     }
 
@@ -380,7 +457,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 2, 90);
         ring.set_rate(1000);
-        ring.set_latency(0.5);
+        ring.set_trim(0.5);
         ring.push(anchor_record(0));
         ring.push(note_record(true, 60, 100));
         pump.drain(10.0);
@@ -390,10 +467,10 @@ mod tests {
         assert_eq!(
             *log.lock().unwrap(),
             vec![
-                // anchor at 10 s, sample 100 is 0.1 s after it, plus 0.5 s latency.
-                Sent::At(10.6, vec![0x92, 60, 90]),
+                // anchor at 10 s, sample 100 is 0.1 s after it, plus the estimate and the trim.
+                Sent::At(10.1 + MIDI_LATENCY_S + 0.5, vec![0x92, 60, 90]),
                 // anchor at 11 s, sample 1500 is 0.5 s after it.
-                Sent::At(11.5 + 0.5, vec![0x82, 60, 0]),
+                Sent::At(11.5 + MIDI_LATENCY_S + 0.5, vec![0x82, 60, 0]),
             ]
         );
     }
@@ -456,13 +533,13 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 0, 100);
         ring.set_rate(1000);
-        ring.set_latency(0.5);
+        ring.set_trim(0.5);
         ring.push(anchor_record(0));
         pump.drain(10.0);
         ring.push(anchor_record(1000));
         ring.push(note_record(true, 60, 1500));
         pump.drain(11.5);
-        assert_eq!(times_sent(&log), vec![10.0 + 1.5 + 0.5]);
+        assert_eq!(times_sent(&log), vec![10.0 + 1.5 + MIDI_LATENCY_S + 0.5]);
     }
 
     #[test]
@@ -473,13 +550,13 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 0, 100);
         ring.set_rate(1000);
-        ring.set_latency(0.5);
+        ring.set_trim(0.5);
         ring.push(anchor_record(0));
         pump.drain(10.0);
         ring.push(anchor_record(1000));
         ring.push(note_record(true, 60, 1500));
         pump.drain(13.0);
-        assert_eq!(times_sent(&log), vec![13.5 + 0.5]);
+        assert_eq!(times_sent(&log), vec![13.5 + MIDI_LATENCY_S + 0.5]);
     }
 
     #[test]
@@ -506,6 +583,61 @@ mod tests {
         }
         audio.pump_chord_midi(0.2);
         assert_events(&events(&log.lock().unwrap()), &ons(0.2 + L, &AM));
+    }
+
+    #[test]
+    fn a_playout_anchor_times_the_notes_from_its_playout_time() {
+        // Rate 1000: the anchor says sample 0 plays at 10 s. The note at sample
+        // 1500 sounds 1.5 s later, with no estimate of the read or the output.
+        let ring = Arc::new(MidiRing::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 0, 100);
+        ring.set_rate(1000);
+        ring.push_playout(0, 10.0);
+        ring.push(note_record(true, 60, 1500));
+        pump.drain(42.0);
+        assert_eq!(times_sent(&log), vec![11.5]);
+    }
+
+    #[test]
+    fn a_playout_anchor_keeps_its_time_across_drains_and_the_trim_applies() {
+        // The anchor is read in one drain, the note in the next, read much
+        // later: the note still goes by the playout time. The trim shifts it.
+        let ring = Arc::new(MidiRing::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 0, 100);
+        ring.set_rate(1000);
+        ring.set_trim(0.25);
+        ring.push_playout(1000, 11.0);
+        pump.drain(11.0);
+        ring.push(note_record(false, 60, 1500));
+        pump.drain(20.0);
+        assert_eq!(times_sent(&log), vec![11.5 + 0.25]);
+    }
+
+    #[test]
+    fn a_playout_anchor_after_an_estimate_replaces_it_in_order() {
+        // An estimated anchor, then a playout anchor in the same drain: the
+        // notes after the playout anchor go by its time, the one before by the estimate.
+        let ring = Arc::new(MidiRing::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 0, 100);
+        ring.set_rate(1000);
+        ring.push(anchor_record(0));
+        ring.push(note_record(true, 60, 500));
+        ring.push_playout(1000, 30.0);
+        ring.push(note_record(true, 62, 1500));
+        pump.drain(10.0);
+        assert_eq!(times_sent(&log), vec![10.5 + MIDI_LATENCY_S, 30.5]);
+    }
+
+    #[test]
+    fn playout_anchors_are_read_back_with_their_times() {
+        let ring = MidiRing::new();
+        ring.push(note_record(true, 60, 3));
+        ring.push_playout(1024, 2.5);
+        ring.push(anchor_record(2048));
+        assert_eq!(ring.playout_anchors(), vec![(1024, 2.5)]);
     }
 
     #[test]

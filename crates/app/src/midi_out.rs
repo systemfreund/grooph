@@ -107,12 +107,12 @@ impl Grooph {
         self.playback_ctl.midi.output_ports = ports;
     }
 
-    /// Gives `audio` the chord sink for the connected port, and its latency.
+    /// Gives `audio` the chord sink for the connected port, and its trim.
     /// The sink is only changed when its channel or velocity changes or the
     /// connection does: a new sink restarts the chord notes.
     pub(crate) fn sync_chord_midi(&mut self, audio: &mut Audio) {
         let settings = self.playback_ctl.devices.midi_out.clone();
-        audio.set_midi_latency(settings.latency_s());
+        audio.set_midi_trim(settings.latency_s());
         let wanted = sink_setting(self.midi_out_connected(), &settings);
         if wanted == self.playback_ctl.midi.output_applied {
             return;
