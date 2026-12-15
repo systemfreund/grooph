@@ -239,7 +239,7 @@ fn chord_symbol(token: &str) -> Result<String, String> {
 
 /// grooph's symbol for an iReal quality. iReal's `o` and `0` are the
 /// diminished and half-diminished signs; `-` is minor. Qualities grooph does
-/// not have (`maj9`, `add9`, `m9`, ...) give `None`.
+/// not have (`sus7`, ...) give `None`.
 fn quality_symbol(suffix: &str) -> Option<&'static str> {
     Some(match suffix {
         "" => "",
