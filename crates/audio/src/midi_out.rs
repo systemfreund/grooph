@@ -7,12 +7,14 @@
 //!
 //! # Timing
 //!
-//! The pump keeps the latest anchor `(sample, t)`, `t` being the app clock
-//! when it read the anchor. A note at sample `n` after it is sent for
-//! `t + (n - sample) / rate + latency`. The output renders a block of samples
-//! in one go, so the anchors of a block are all read at about the block's
-//! render time, and `n - sample` places a note inside the block. The error
-//! is the pump's read delay (about a millisecond natively) and the latency:
+//! The pump keeps an anchor `(sample, t)`, `t` being the app clock when a
+//! drain first read an anchor. A note at sample `n` is sent for
+//! `t + (n - sample) / rate + latency`. A drain takes a new anchor only when
+//! its clock is more than a block away from the time the kept anchor predicts:
+//! the drains between take the kept one, so their notes stay in order. The
+//! output renders a block of samples in one go, so `n - sample` places a note
+//! inside the block. The error is the pump's read delay (about a millisecond
+//! natively) and the latency:
 //! [`MIDI_LATENCY_S`] is the delay from a sample's render to its sound, an
 //! assumed audio buffer. Set the real one with [`crate::Audio::set_midi_latency`];
 //! the click and the chord then sound together, as the synth hears them.
@@ -62,6 +64,12 @@ fn decode(record: u64) -> (u64, u8, u64) {
     let kind = record & ((1 << KIND_BITS) - 1);
     let note = ((record >> KIND_BITS) & ((1 << NOTE_BITS) - 1)) as u8;
     (kind, note, record >> SAMPLE_SHIFT)
+}
+
+/// The sample of an anchor record; `None` for a note.
+fn anchor_sample(record: u64) -> Option<u64> {
+    let (kind, _, sample) = decode(record);
+    (kind == KIND_ANCHOR).then_some(sample)
 }
 
 /// Single-producer, single-consumer ring of records: the audio thread writes,
@@ -145,10 +153,12 @@ pub(crate) struct ChordMidiPump {
     sink: Box<dyn TimedMidiSink>,
     channel: u8,
     velocity: u8,
-    /// The latest anchor read: its sample and the app clock when it was read.
+    /// The anchor the drains time by: its sample and the app clock then.
     anchor: Option<(u64, f64)>,
     /// Notes this pump has sent a note-on for and no note-off yet.
     sounding: [bool; 128],
+    /// The records of the drain in progress, kept to reuse the buffer.
+    batch: Vec<u64>,
 }
 
 impl ChordMidiPump {
@@ -161,7 +171,15 @@ impl ChordMidiPump {
         velocity: u8,
     ) -> Self {
         while ring.pop().is_some() {}
-        Self { ring, sink, channel, velocity, anchor: None, sounding: [false; 128] }
+        Self {
+            ring,
+            sink,
+            channel,
+            velocity,
+            anchor: None,
+            sounding: [false; 128],
+            batch: Vec::with_capacity(CAPACITY),
+        }
     }
 
     /// Send what the audio thread has written, given the app clock `now`.
@@ -171,17 +189,26 @@ impl ChordMidiPump {
         }
         let latency = self.ring.latency();
         let rate = f64::from(self.ring.rate.load(Ordering::Relaxed));
+        self.batch.clear();
         while let Some(record) = self.ring.pop() {
+            self.batch.push(record);
+        }
+        // Every anchor of a drain is read at `now`, so only the first one of
+        // the drain may set the time: a time per anchor would send the notes
+        // between two of them out of order.
+        if let Some(sample) = self.batch.iter().find_map(|&record| anchor_sample(record)) {
+            self.anchor = Some(self.reanchor(sample, now, rate));
+        }
+        // Notes before the first anchor have no time yet; a source always
+        // writes an anchor first.
+        let Some((anchor_sample, anchor_time)) = self.anchor else {
+            return;
+        };
+        for &record in &self.batch {
             let (kind, note, sample) = decode(record);
             if kind == KIND_ANCHOR {
-                self.anchor = Some((sample, now));
                 continue;
             }
-            // Notes before the first anchor have no time yet; a source
-            // always writes an anchor first.
-            let Some((anchor_sample, anchor_time)) = self.anchor else {
-                continue;
-            };
             let at = anchor_time + (sample as f64 - anchor_sample as f64) / rate + latency;
             let on = kind == KIND_NOTE_ON;
             let bytes = if on {
@@ -191,6 +218,22 @@ impl ChordMidiPump {
             };
             self.sink.send_at(at, &bytes);
             self.sounding[usize::from(note)] = on;
+        }
+    }
+
+    /// The anchor to time by after `sample` is read at `now`: the current one,
+    /// unless `now` is more than a block away from the time it predicts for
+    /// `sample`. A block of drift is the most a read can be off by.
+    fn reanchor(&self, sample: u64, now: f64, rate: f64) -> (u64, f64) {
+        let block = ANCHOR_EVERY as f64 / rate;
+        match self.anchor {
+            Some((anchor_sample, anchor_time))
+                if (now - (anchor_time + (sample as f64 - anchor_sample as f64) / rate)).abs()
+                    <= block =>
+            {
+                (anchor_sample, anchor_time)
+            }
+            _ => (sample, now),
         }
     }
 
@@ -370,6 +413,101 @@ mod tests {
         assert_eq!(sent[2], Sent::AllOff(0));
     }
 
+    fn times_sent(log: &Mutex<Vec<Sent>>) -> Vec<f64> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|s| match s {
+                Sent::At(t, _) => Some(*t),
+                Sent::AllOff(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn anchors_read_in_one_drain_keep_the_notes_in_order() {
+        // Four anchors and two notes, all read in one drain at 10 s. The notes
+        // must keep their order and their sample times.
+        let ring = Arc::new(MidiRing::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 0, 100);
+        ring.set_rate(48_000);
+        for sample in [0, 1024, 2048, 3072] {
+            ring.push(anchor_record(sample));
+        }
+        ring.push(note_record(true, 60, 1500));
+        ring.push(note_record(true, 62, 3500));
+        pump.drain(10.0);
+        let want =
+            [10.0 + 1500.0 / 48_000.0 + MIDI_LATENCY_S, 10.0 + 3500.0 / 48_000.0 + MIDI_LATENCY_S];
+        let got = times_sent(&log);
+        assert_eq!(got.len(), 2, "{got:?}");
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-9, "got {got:?}, want {want:?}");
+        }
+    }
+
+    #[test]
+    fn an_anchor_within_a_block_of_its_prediction_keeps_the_old_time() {
+        // Rate 1000: a block is 1.024 s. The anchor at sample 1000 is read at
+        // 11.5 s, 0.5 s after the 11.0 s the first anchor predicts: within a
+        // block, so the first anchor's time stays.
+        let ring = Arc::new(MidiRing::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 0, 100);
+        ring.set_rate(1000);
+        ring.set_latency(0.5);
+        ring.push(anchor_record(0));
+        pump.drain(10.0);
+        ring.push(anchor_record(1000));
+        ring.push(note_record(true, 60, 1500));
+        pump.drain(11.5);
+        assert_eq!(times_sent(&log), vec![10.0 + 1.5 + 0.5]);
+    }
+
+    #[test]
+    fn an_anchor_past_a_block_of_its_prediction_takes_its_time() {
+        // Rate 1000: the anchor at sample 1000 is read at 13.0 s, 2 s after the
+        // 11.0 s its prediction gives: drift past a block, so it takes over.
+        let ring = Arc::new(MidiRing::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 0, 100);
+        ring.set_rate(1000);
+        ring.set_latency(0.5);
+        ring.push(anchor_record(0));
+        pump.drain(10.0);
+        ring.push(anchor_record(1000));
+        ring.push(note_record(true, 60, 1500));
+        pump.drain(13.0);
+        assert_eq!(times_sent(&log), vec![13.5 + 0.5]);
+    }
+
+    #[test]
+    fn the_first_chord_is_timed_from_the_first_sample_rendered() {
+        // The output opens at 0 s but the first sample renders at 0.2 s (the
+        // device's start-up): the first chord goes out for 0.2 s, not 0 s.
+        let score = Score::new(vec![meter_click_bar(TimeSignature::FOUR_FOUR)]);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut audio = Audio::new(BPM).unwrap();
+        audio.skip_output = true;
+        audio.set_audio_settings(AudioSettings { metronome_muted: true, ..Default::default() });
+        audio.set_playback_options(PlaybackOptions {
+            played: Played::Clicks,
+            chords: Some(ChordProgression::parse("Am|F|C|G").unwrap()),
+            chord_pad: true,
+            ..Default::default()
+        });
+        audio.set_chord_midi(Some(Box::new(Fake(Arc::clone(&log)))), 0, 100);
+        audio.update(&PlayerState::Playing, BPM, &score, 0.0);
+        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
+        audio.pump_chord_midi(0.0);
+        for _ in 0..512 {
+            source.next().unwrap();
+        }
+        audio.pump_chord_midi(0.2);
+        assert_events(&events(&log.lock().unwrap()), &ons(0.2 + L, &AM));
+    }
+
     use crate::{Audio, AudioSettings, MetronomeSource, PlaybackOptions, Played, PlayerState};
     use grooph_measure::chord::ChordProgression;
     use grooph_measure::click::meter_click_bar;
@@ -425,9 +563,6 @@ mod tests {
         let mut pending = actions.to_vec();
         for n in 0..total {
             let now = n as f64 / f64::from(RATE);
-            if n % 1024 == 0 {
-                audio.pump_chord_midi(now);
-            }
             while pending.first().is_some_and(|&(at, _)| now >= at) {
                 match pending.remove(0).1 {
                     Action::Stop => {
@@ -441,6 +576,10 @@ mod tests {
                 }
             }
             samples.push(source.next().unwrap());
+            // Read the anchors just after the sample they mark is rendered.
+            if n % 1024 == 0 {
+                audio.pump_chord_midi(now);
+            }
         }
         audio.pump_chord_midi(total as f64 / f64::from(RATE));
         let sent = std::mem::take(&mut *log.lock().unwrap());

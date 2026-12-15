@@ -1003,9 +1003,6 @@ impl MetronomeSource {
             )
         };
         midi_ring.set_rate(sample_rate);
-        if midi_on {
-            midi_ring.push(midi_out::anchor_record(0));
-        }
 
         let seed = local_params.seed;
         let mut tick_source = TickSource::new(sample_rate);
@@ -1175,6 +1172,11 @@ impl Iterator for MetronomeSource {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
+        // The first sample's anchor is written when it renders, not when the
+        // source is built: the device may start rendering later.
+        if self.samples_processed == 0 && self.midi_on {
+            self.midi_ring.push(midi_out::anchor_record(0));
+        }
         self.update_local_state();
         self.update_shared_state();
         // Playback stopped or the score has no chords any more: no note stays on.
