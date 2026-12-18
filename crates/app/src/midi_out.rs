@@ -78,6 +78,12 @@ pub(crate) fn sink_change(
     }
 }
 
+/// The names of the connected outputs: the chords' port, and the drum
+/// notes' port when it is one of their own.
+pub(crate) fn output_names(chords: Option<&str>, drums: Option<&str>) -> Vec<String> {
+    chords.into_iter().chain(drums).map(str::to_owned).collect()
+}
+
 /// Whether the MIDI input is a device one of the outputs is too: such a
 /// device may send back the notes it is sent (soft thru), which then count
 /// as played hits. Compared by device, not by port (see `device_key`).
@@ -207,19 +213,15 @@ impl Grooph {
     /// notes' port when they have one (see [`echoes_hits`]).
     pub(crate) fn connected_output_names(&self) -> Vec<String> {
         let settings = &self.playback_ctl.devices.midi_out;
-        let mut names = Vec::new();
-        if self.midi_out_connected()
-            && let Some(id) = settings.port_id.as_deref()
-            && let Some(port) = self.playback_ctl.midi.output_ports.iter().find(|p| p.id == id)
-        {
-            names.push(port.name.clone());
-        }
-        if self.drum_midi_out_connected()
-            && let Some(name) = settings.drum_port.clone()
-        {
-            names.push(name);
-        }
-        names
+        let chords = self
+            .midi_out_connected()
+            .then_some(settings.port_id.as_deref())
+            .flatten()
+            .and_then(|id| self.playback_ctl.midi.output_ports.iter().find(|p| p.id == id))
+            .map(|port| port.name.as_str());
+        let drums =
+            self.drum_midi_out_connected().then_some(settings.drum_port.as_deref()).flatten();
+        output_names(chords, drums)
     }
 
     /// Gives `audio` the chord sink and the drum setting. The chord sink is
@@ -354,16 +356,24 @@ mod tests {
     }
 
     #[test]
-    fn the_echo_hint_shows_when_the_input_is_a_device_an_output_is_too() {
-        let out = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        // The same device as the chords' output: its notes come back.
-        assert!(echoes_hits(Some("TD-17"), &out(&["TD-17"])));
-        // A different device, or no connected output, or no input: no hint.
-        assert!(!echoes_hits(Some("TD-17"), &out(&["Synth"])));
-        assert!(!echoes_hits(Some("TD-17"), &[]));
-        assert!(!echoes_hits(None, &out(&["TD-17"])));
-        // The drum port counts too, next to the chords' port.
-        assert!(echoes_hits(Some("TD-17"), &out(&["Synth", "TD-17"])));
+    fn the_echo_hint_shows_for_the_same_device_on_the_chords_or_the_drums() {
+        // The chords' port is the input's device: its notes come back.
+        let chords = output_names(Some("TD-17"), None);
+        assert!(echoes_hits(Some("TD-17"), &chords));
+        // The drum port is the input's device (the chords are another one).
+        let drums = output_names(Some("Synth"), Some("TD-17"));
+        assert!(echoes_hits(Some("TD-17"), &drums));
+        // Drums on the chords' port (Same as chords): the same device again.
+        assert!(echoes_hits(Some("TD-17"), &output_names(Some("TD-17"), None)));
+    }
+
+    #[test]
+    fn the_echo_hint_does_not_show_for_other_devices_or_without_a_connection() {
+        // Different devices on both outputs.
+        assert!(!echoes_hits(Some("TD-17"), &output_names(Some("Synth"), Some("Pad"))));
+        // No output connected, or no input.
+        assert!(!echoes_hits(Some("TD-17"), &output_names(None, None)));
+        assert!(!echoes_hits(None, &output_names(Some("TD-17"), Some("TD-17"))));
     }
 
     #[test]
