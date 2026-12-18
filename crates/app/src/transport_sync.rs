@@ -380,7 +380,13 @@ impl Grooph {
             self.playback_ctl.midi.sync_settle_until = None;
         }
         if let Some(to) = seek {
-            audio.seek_at(to, at);
+            // A Continue's seek lands on its tick as it is (a beat, see `steer_seek`),
+            // so the beat's click plays at the landing; the others are anchored.
+            if seek_now {
+                audio.seek(to);
+            } else {
+                audio.seek_at(to, at);
+            }
             self.playback_ctl.midi.sync_seek_now = false;
         }
         audio.set_sync_tempo(Some(step.ratio));
