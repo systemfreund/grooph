@@ -1554,6 +1554,11 @@ impl Grooph {
                 }
             }
         };
+        // A transport event wakes an idle UI, which takes it in its frame.
+        if let Some(input) = sync_input.as_mut() {
+            let ctx = cc.egui_ctx.clone();
+            input.set_event_notifier(Some(Arc::new(move || ctx.request_repaint())));
+        }
         if let (Some(input), Some(port_id)) =
             (sync_input.as_mut(), state.devices.sync_port_id.as_ref())
         {

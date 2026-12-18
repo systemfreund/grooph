@@ -201,7 +201,6 @@ impl Grooph {
         };
         let events = input.drain_transport();
         let running = input.running();
-        let position = input.quarters_at(now);
         let clock_bpm = f64::from(input.bpm());
 
         for event in events {
@@ -229,6 +228,9 @@ impl Grooph {
             self.playback_ctl.midi.sync_following = false;
         }
 
+        let Some(input) = self.playback_ctl.midi.sync_input.as_ref() else {
+            return;
+        };
         let following = self.playback_ctl.midi.sync_following;
         let lost = self.playback_ctl.midi.sync_lost;
         let plan_bpm = f64::from(self.played_bpm());
@@ -247,23 +249,36 @@ impl Grooph {
             return;
         };
         // Lost or not running: the last tempo goes on, and nothing is steered.
-        let Some(q) = position.filter(|_| driven) else {
+        if !driven {
+            return;
+        }
+        // A Continue's position is not known until the first pulse after it: the
+        // seek waits for that pulse, and the cursor keeps its last tempo until then.
+        if seek_now && !input.has_pulse() {
+            return;
+        }
+        let Some(timed) = audio.playback_timed() else {
             return;
         };
-        let Some((cursor, loop_ticks)) = audio.playback_position() else {
-            return;
-        };
-        let loop_ticks = loop_ticks as f64;
+        let loop_ticks = timed.loop_ticks as f64;
         if loop_ticks <= 0.0 {
             return;
         }
+        // The cursor is compared with the clock at the time its sample plays,
+        // so a click lands on the clock's beat; without the output's playout
+        // times, the clock is read at this frame.
+        let at_steer = timed.playout.unwrap_or(now);
+        let at_seek = timed.playout_seek.unwrap_or(now);
+        let Some(q) = input.quarters_at(at_steer) else {
+            return;
+        };
         let target = target_tick(loop_start, q, loop_ticks);
-        let step = follow(target, cursor, loop_ticks, clock_bpm, plan_bpm);
-        if seek_now {
-            audio.seek(target);
+        let step = follow(target, timed.tick, loop_ticks, clock_bpm, plan_bpm);
+        if seek_now || step.seek.is_some() {
+            // A seek takes effect at the next block: the clock is read at its playout.
+            let q_seek = input.quarters_at(at_seek).unwrap_or(q);
+            audio.seek(target_tick(loop_start, q_seek, loop_ticks));
             self.playback_ctl.midi.sync_seek_now = false;
-        } else if let Some(at) = step.seek {
-            audio.seek(at);
         }
         audio.set_sync_tempo(Some(step.ratio));
         self.playback_ctl.midi.sync_ratio = Some(step.ratio);
