@@ -1489,6 +1489,17 @@ mod tests {
         seconds: f64,
         drums: Option<DrumNotes>,
     ) -> Vec<Sent> {
+        kit_run_at(notation, options, seconds, drums, None)
+    }
+
+    /// [`kit_run`] with the external sync tempo `ratio` (see `Audio::set_sync_tempo`).
+    fn kit_run_at(
+        notation: &str,
+        options: PlaybackOptions,
+        seconds: f64,
+        drums: Option<DrumNotes>,
+        ratio: Option<f64>,
+    ) -> Vec<Sent> {
         let score = grooph_measure::notation::parse_score(notation).unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut audio = Audio::new(BPM).unwrap();
@@ -1497,6 +1508,7 @@ mod tests {
         audio.set_playback_options(options);
         let drums = drums.map(|notes| DrumMidi { notes, own_port: None });
         audio.set_chord_midi(Some(Box::new(Fake(Arc::clone(&log)))), 0, 100, drums);
+        audio.set_sync_tempo(ratio);
         audio.update(&PlayerState::Playing, BPM, &score, 0.0);
         let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
         let total = (seconds * f64::from(RATE)) as usize;
@@ -1532,6 +1544,25 @@ mod tests {
         for (on, off) in ev.iter().filter(|e| e.1).zip(ev.iter().filter(|e| !e.1)) {
             assert!((off.0 - on.0 - DRUM_GATE_S).abs() < 1e-9);
             assert_eq!(off.2, on.2);
+        }
+    }
+
+    #[test]
+    fn kit_hits_under_a_sync_tempo_stay_on_the_grid_of_the_steered_cursor() {
+        // The clock sets the tempo: at a ratio of 1.25 to 100 bpm a beat is
+        // 0.48 s, not 0.6 s, and the hits fall on that grid (the drum notes
+        // are timed by their sample, which the steered cursor decides).
+        let sent = kit_run_at(
+            "4/4 >K:q S:q (S):q S:q",
+            PlaybackOptions::default(),
+            2.0,
+            Some(kit_notes()),
+            Some(1.25),
+        );
+        let ons: Vec<f64> = drum_events(&sent).iter().filter(|e| e.1).map(|e| e.0).collect();
+        assert!(ons.len() >= 4, "{ons:?}");
+        for (got, want) in ons.iter().zip([0.0, 0.48, 0.96, 1.44]) {
+            assert!((got - (want + L)).abs() < 0.002, "{got} vs {want}");
         }
     }
 
