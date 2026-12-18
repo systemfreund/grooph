@@ -311,7 +311,7 @@ impl Grooph {
             return;
         }
         // Also cancels a calibration run.
-        self.stop_transport();
+        self.stop_transport(crate::StopReason::PageSwitch);
         if self.metronome_mode() {
             self.close_metronome();
         }

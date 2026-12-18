@@ -20,7 +20,7 @@ impl Grooph {
             // (= cancels) it.
             if self.playback_ctl.play_along.calibration.is_some() {
                 if i.key_pressed(Key::Space) {
-                    self.stop_transport();
+                    self.stop_transport(crate::StopReason::Other);
                 }
                 return;
             }

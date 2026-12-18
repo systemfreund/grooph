@@ -687,6 +687,17 @@ impl Grooph {
     }
 
     /// Big tempo display with steppers, a slider and tap tempo.
+    /// A value the open tempo picker moved to: the page's tempo, the start
+    /// tempo in the Score tab, where an opening of the picker is one undo
+    /// step (#385).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "#385: the BPM picker writes through it once implemented")
+    )]
+    pub(crate) fn pick_tempo(&mut self, _bpm: u32) {
+        unimplemented!("#385: one undo step per opening of the BPM picker")
+    }
+
     fn bpm_editor(&mut self, ui: &mut Ui) {
         let mut bpm = self.tab_playback().bpm;
         ui.vertical_centered(|ui| {

@@ -264,6 +264,24 @@ impl Measure {
         Measure { voices: vec![VoiceBar::new_init(time_signature, init)] }
     }
 
+    /// The tempo change on this bar's downbeat (quarters per minute), if
+    /// it has one (#385).
+    pub fn tempo_change(&self) -> Option<u32> {
+        unimplemented!("#385: tempo changes per bar")
+    }
+
+    /// Set or clear the bar's tempo change. Only [`crate::Score`] calls
+    /// it, so the score's tempo rule holds.
+    #[cfg_attr(not(test), expect(dead_code, reason = "#385: Score sets it once implemented"))]
+    pub(crate) fn set_tempo_change(&mut self, _bpm: Option<u32>) {
+        unimplemented!("#385: tempo changes per bar")
+    }
+
+    /// The measure without its tempo change.
+    pub fn without_tempo_change(self) -> Self {
+        unimplemented!("#385: tempo changes per bar")
+    }
+
     /// The voices, the first one upper.
     pub fn voices(&self) -> &[VoiceBar] {
         &self.voices
@@ -521,5 +539,91 @@ impl Debug for Measure {
             voice.fmt(f)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notation::parse_score;
+
+    fn bar(text: &str) -> Measure {
+        parse_score(text).unwrap().into_measures().remove(0)
+    }
+
+    /// A measure as saved before #385, without `tempo`.
+    const SAVED_BEFORE_TEMPOS: &str = r#"{"time_signature":(beats:2,beat_unit:4),"voices":[{"beats":[(duration:Simple(Half),heads:[(instrument:Rhythm)])]}]}"#;
+
+    #[test]
+    fn a_measure_with_a_tempo_change_round_trips_through_serde() {
+        let mut m = bar("2/4 h");
+        m.set_tempo_change(Some(96));
+        let text = ron::to_string(&m).unwrap();
+        assert!(text.ends_with(r#","tempo":96}"#), "{text}");
+        let back: Measure = ron::from_str(&text).unwrap();
+        assert_eq!(back.tempo_change(), Some(96));
+        assert_eq!(back, m);
+    }
+
+    #[test]
+    fn a_measure_saved_without_a_tempo_reads_as_no_change() {
+        let m: Measure = ron::from_str(SAVED_BEFORE_TEMPOS).unwrap();
+        assert_eq!(m.tempo_change(), None);
+    }
+
+    #[test]
+    fn a_tempo_change_outside_20_to_300_does_not_load() {
+        for bpm in [0, 19, 301] {
+            let text = SAVED_BEFORE_TEMPOS.replacen("]}]}", &format!("]}}],\"tempo\":{bpm}}}"), 1);
+            assert!(ron::from_str::<Measure>(&text).is_err(), "tempo {bpm} loaded: {text}");
+        }
+    }
+
+    #[test]
+    fn the_tempo_change_is_part_of_a_measures_equality() {
+        let plain = bar("2/4 h");
+        let mut marked = plain.clone();
+        marked.set_tempo_change(Some(96));
+        assert_ne!(marked, plain);
+        assert_eq!(marked.without_tempo_change(), plain);
+    }
+
+    #[test]
+    fn every_edit_of_a_bar_keeps_its_tempo_change() {
+        let mut m = bar("4/4 S-H:e H:e H:q H:h ; K:q K:q K:h");
+        m.set_tempo_change(Some(132));
+        let mut cleaned = m.clone();
+        cleaned.clean_up();
+        assert_eq!(cleaned.tempo_change(), Some(132), "clean up");
+        assert_eq!(m.cleaned_up().tempo_change(), Some(132), "cleaned up");
+        let voicing = Voicing::default();
+        assert_eq!(m.revoiced(&voicing).unwrap().tempo_change(), Some(132), "revoiced");
+        let switched = m.with_voice_switched(Instrument::Kick, 0, false, 2).unwrap();
+        assert_eq!(switched.tempo_change(), Some(132), "voice switched");
+        assert_eq!(m.empty_like(TimeSignature::THREE_FOUR).tempo_change(), Some(132), "empty like");
+        let mut refit = m.clone();
+        refit.set_time_signature(TimeSignature::new(2, 2)).unwrap();
+        assert_eq!(refit.tempo_change(), Some(132), "new meter");
+    }
+
+    #[test]
+    fn law_measure_serde_roundtrip_over_random_measures() {
+        use crate::generator::{GeneratorSettings, Rng, generate_measure};
+        for seed in 0..60 {
+            let mut rng = Rng::new(seed);
+            let plain = generate_measure(&GeneratorSettings::default(), &mut rng).unwrap();
+            // Without a change: the same text as a measure saved before #385.
+            let text = ron::to_string(&plain).unwrap();
+            assert!(!text.contains("tempo"), "seed {seed}: {text}");
+            let back: Measure = ron::from_str(&text).unwrap();
+            assert_eq!(back, plain, "seed {seed}");
+            assert_eq!(back.tempo_change(), None, "seed {seed}");
+            // With a change.
+            let mut marked = plain.clone();
+            marked.set_tempo_change(Some(20 + rng.below(281) as u32));
+            let back: Measure = ron::from_str(&ron::to_string(&marked).unwrap()).unwrap();
+            assert_eq!(back, marked, "seed {seed}");
+            assert_eq!(back.tempo_change(), marked.tempo_change(), "seed {seed}");
+        }
     }
 }

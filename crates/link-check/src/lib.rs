@@ -99,6 +99,12 @@ mod tests {
     }
 
     #[test]
+    fn a_score_link_with_tempo_marks_passes() {
+        let link = "v=2&r=4/4+%E2%99%A9%3D96+q+q+q+q+%7C+q%3D120+h+h&p=score";
+        assert_eq!(check_query(link), None);
+    }
+
+    #[test]
     fn the_app_s_own_messages_explain_the_rest() {
         let too_long = check_query("v=2&ts=7/8&click=q+q+q+q").unwrap();
         assert!(too_long.starts_with("click:"), "{too_long}");

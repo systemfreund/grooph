@@ -71,7 +71,7 @@ impl Grooph {
     /// discarded: no "Your run" window, and no earlier one shows again.
     pub(crate) fn open_drum_map(&mut self, key: String) {
         self.playback_ctl.accuracy.tracker.discard_session();
-        self.stop_transport();
+        self.stop_transport(crate::StopReason::Other);
         self.playback_ctl.accuracy.tracker.dismiss_summary();
         let dialogs = &mut self.ui.dialogs;
         if let Some(open) = dialogs.picker.replace(Picker::DrumMap) {

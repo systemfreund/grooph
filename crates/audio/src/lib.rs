@@ -2118,4 +2118,361 @@ mod tests {
         assert_eq!(count_in_of(TimeSignature::SIX_EIGHT), [C, S, S, C, S, S]);
         assert_eq!(count_in_of(TimeSignature::FOUR_FOUR), [C, C, C, C]);
     }
+
+    // #385: tempo changes per bar, as the engine plays them.
+
+    const RATE: u32 = 8_000;
+
+    /// Four bars of 4/4 at a start tempo of `start`, ♩=`change` from bar
+    /// `at` (counted from 1).
+    fn changing_score(start: u32, at: usize, change: u32) -> Score {
+        let mut score = score_of(TimeSignature::FOUR_FOUR, 4);
+        score.set_start_bpm(start);
+        score.set_tempo_change(at - 1, Some(change));
+        score
+    }
+
+    /// Samples of a 4/4 bar at `bpm`.
+    fn bar_samples(bpm: f64) -> f64 {
+        4.0 * 60.0 / bpm * f64::from(RATE)
+    }
+
+    /// A source playing `score` at its start tempo with `options`.
+    fn started(score: &Score, options: PlaybackOptions) -> (Audio, MetronomeSource) {
+        let bpm = score.start_bpm();
+        let mut audio = Audio::new(bpm).unwrap();
+        audio.set_audio_settings(silent_settings());
+        audio.set_playback_options(options);
+        audio.update(&PlayerState::Playing, bpm, score, 0.0);
+        let source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
+        (audio, source)
+    }
+
+    /// Samples of the count-in, then for each of the next `bars` bars the
+    /// bar played (from 1), the bars played before it and its length in
+    /// samples.
+    fn bars_heard(source: &mut MetronomeSource, bars: usize) -> (u64, Vec<(usize, u64, u64)>) {
+        source.next();
+        let mut count_in = 1;
+        while source.tick_source.in_count_in() {
+            source.next();
+            count_in += 1;
+        }
+        let at = |s: &MetronomeSource| {
+            s.local_params.plan.timing.measure_at_global_tick(s.tick_source.cursor()) + 1
+        };
+        let mut out = Vec::new();
+        let (mut bar, mut played, mut start) =
+            (at(source), source.tick_source.bars(), source.samples_processed as u64);
+        while out.len() < bars {
+            source.next();
+            if source.tick_source.bars() != played {
+                let now = source.samples_processed as u64;
+                out.push((bar, played, now - start));
+                (bar, played, start) = (at(source), source.tick_source.bars(), now);
+            }
+        }
+        (count_in, out)
+    }
+
+    fn assert_samples(got: u64, want: f64, what: &str) {
+        assert!((got as f64 - want).abs() <= 2.0, "{what}: {got} samples, want {want}");
+    }
+
+    #[test]
+    fn a_loop_from_the_middle_counts_in_and_plays_each_bar_at_its_own_tempo() {
+        let score = changing_score(100, 3, 120);
+        let options =
+            PlaybackOptions { count_in: true, range: BarRange::new(1, 2), ..Default::default() };
+        let (_audio, mut source) = started(&score, options);
+        let (count_in, bars) = bars_heard(&mut source, 3);
+        assert_samples(count_in, bar_samples(100.0), "count-in at bar 2's tempo");
+        let want = [(2, 100.0), (3, 120.0), (2, 100.0)];
+        for (&(bar, _, len), (want_bar, bpm)) in bars.iter().zip(want) {
+            assert_eq!(bar, want_bar);
+            assert_samples(len, bar_samples(bpm), &format!("bar {bar}"));
+        }
+    }
+
+    #[test]
+    fn a_loop_after_the_first_change_counts_in_at_the_written_tempo() {
+        let score = changing_score(100, 3, 120);
+        let options =
+            PlaybackOptions { count_in: true, range: BarRange::new(2, 3), ..Default::default() };
+        let (_audio, mut source) = started(&score, options);
+        let (count_in, bars) = bars_heard(&mut source, 3);
+        assert_samples(count_in, bar_samples(120.0), "count-in at bar 3's tempo");
+        for (bar, _, len) in bars {
+            assert_samples(len, bar_samples(120.0), &format!("bar {bar}"));
+        }
+    }
+
+    #[test]
+    fn a_ramp_speeds_up_the_start_bars_on_every_pass_but_never_a_changed_bar() {
+        // From 100 up by 20 a bar; bars 2-3 loop, bar 3 is ♩=120.
+        let score = changing_score(100, 3, 120);
+        let ramp = TempoRamp {
+            enabled: true,
+            target_bpm: 200,
+            step_bpm: 20,
+            every: 1,
+            ..TempoRamp::default()
+        };
+        let options = PlaybackOptions {
+            count_in: true,
+            ramp,
+            range: BarRange::new(1, 2),
+            ..Default::default()
+        };
+        let (_audio, mut source) = started(&score, options);
+        let (count_in, bars) = bars_heard(&mut source, 4);
+        // The count-in plays bar 2's marking at a ramp scale of 1.0.
+        assert_samples(count_in, bar_samples(100.0), "count-in");
+        // After the wrap bar 2 plays its marking × the ramp's scale for the
+        // bars played (100 → 140 at the third bar); bar 3 its written 120.
+        let want = [(2, 0, 100.0), (3, 1, 120.0), (2, 2, 140.0), (3, 3, 120.0)];
+        for (&(bar, played, len), (want_bar, want_played, bpm)) in bars.iter().zip(want) {
+            assert_eq!((bar, played), (want_bar, want_played));
+            assert_samples(len, bar_samples(bpm), &format!("bar {bar}, pass at {played}"));
+        }
+    }
+
+    #[test]
+    fn a_tempo_change_edited_while_playing_is_heard_on_the_bar_without_starting_over() {
+        let mut score = score_of(TimeSignature::FOUR_FOUR, 4);
+        score.set_start_bpm(120);
+        let (mut audio, mut source) = started(&score, PlaybackOptions::default());
+        // Halfway through bar 1.
+        for _ in 0..(bar_samples(120.0) / 2.0) as usize {
+            source.next();
+        }
+        let cursor = source.tick_source.cursor();
+        score.set_tempo_change(2, Some(60));
+        audio.update(&PlayerState::Playing, 120, &score, 0.0);
+        source.next();
+        assert!(source.tick_source.cursor() >= cursor, "the cursor went back");
+        assert_eq!(source.tick_source.bars(), 0, "playback started over");
+        let (_, bars) = bars_heard(&mut source, 3);
+        assert_eq!(bars[1].0, 2);
+        assert_samples(bars[1].2, bar_samples(120.0), "bar 2");
+        assert_eq!(bars[2].0, 3);
+        assert_samples(bars[2].2, bar_samples(60.0), "bar 3 at the new tempo");
+    }
+
+    /// The samples at which the next `n` chords (or strokes) start, and the
+    /// samples of the MIDI note-ons sent meanwhile.
+    fn chord_samples(source: &mut MetronomeSource, n: usize) -> (Vec<u64>, Vec<u64>) {
+        let mut chords = Vec::new();
+        let mut notes = Vec::new();
+        source.heard.clear();
+        while chords.len() < n {
+            let before = source.heard.len();
+            source.next();
+            let now = source.samples_processed as u64 - 1;
+            for (_, sound) in &source.heard[before..] {
+                if matches!(sound, SoundType::Chord { .. } | SoundType::Stroke { .. }) {
+                    chords.push(now);
+                }
+            }
+            while let Some(record) = source.midi_ring.pop() {
+                let (kind, _, sample) = midi_out::decode(record);
+                if kind == 1 || kind == 3 {
+                    notes.push(sample);
+                }
+            }
+        }
+        (chords, notes)
+    }
+
+    #[test]
+    fn chords_and_their_midi_notes_start_at_the_barlines_of_each_bars_tempo() {
+        // Bar 1 at 120 lasts 2 s, bar 2 at 60 lasts 4 s.
+        let score = changing_score(120, 2, 60);
+        let options = PlaybackOptions {
+            chords: Some(ChordProgression::parse("C|F|G|C").unwrap()),
+            chord_pad: false,
+            ..Default::default()
+        };
+        let (mut audio, mut source) = started(&score, options);
+        audio.set_chord_midi(Some(Box::new(QuietSink)), 0, 100);
+        audio.update(&PlayerState::Playing, 120, &score, 0.0);
+        let (chords, notes) = chord_samples(&mut source, 3);
+        let start = chords[0] as f64;
+        assert_samples(chords[1], start + bar_samples(120.0), "chord of bar 2");
+        assert_samples(chords[2], start + bar_samples(120.0) + bar_samples(60.0), "chord of bar 3");
+        for &chord in &chords {
+            assert!(
+                notes.iter().any(|&n| (n as f64 - chord as f64).abs() <= 2.0),
+                "no MIDI note at {chord}"
+            );
+        }
+    }
+
+    #[test]
+    fn strokes_follow_the_bars_tempo_while_their_notes_stay_spread_ms_apart() {
+        use grooph_measure::strum::{ChordStyle, Stroke, StrokeDirection, StrumPattern};
+        let ts = TimeSignature::FOUR_FOUR;
+        let q = DEFAULT_GRID.ticks_per_beat(&ts);
+        let strokes = (0..4)
+            .map(|k| Stroke {
+                offset_ticks: k * q,
+                direction: StrokeDirection::Down,
+                accent: false,
+            })
+            .collect();
+        let pattern = StrumPattern::new(DEFAULT_GRID.ticks_per_measure(&ts), strokes).unwrap();
+        let score = changing_score(120, 2, 60);
+        let options = PlaybackOptions {
+            chords: Some(ChordProgression::parse("C|C").unwrap()),
+            chord_pad: false,
+            chord_style: ChordStyle::Strum { pattern, spread_ms: 20 },
+            ..Default::default()
+        };
+        let (mut audio, mut source) = started(&score, options);
+        audio.set_chord_midi(Some(Box::new(QuietSink)), 0, 100);
+        audio.update(&PlayerState::Playing, 120, &score, 0.0);
+        let (strokes, notes) = chord_samples(&mut source, 6);
+        // A quarter lasts 0.5 s in bar 1 and 1 s in bar 2.
+        assert_samples(strokes[1] - strokes[0], f64::from(RATE) / 2.0, "strokes in bar 1");
+        assert_samples(strokes[5] - strokes[4], f64::from(RATE), "strokes in bar 2");
+        // The notes of a stroke: 20 ms apart in either bar.
+        let spread = f64::from(RATE) * 0.020;
+        for &stroke in [strokes[0], strokes[4]].iter() {
+            let mut of: Vec<u64> =
+                notes.iter().copied().filter(|&n| n >= stroke && n < stroke + 2_000).collect();
+            of.sort_unstable();
+            assert!(of.len() >= 2, "stroke at {stroke}: {of:?}");
+            assert_samples(of[1] - of[0], spread, &format!("notes of the stroke at {stroke}"));
+        }
+    }
+
+    /// A score of 2 to 5 bars of 4/4 with a random start tempo and random
+    /// tempo changes, for the laws.
+    fn random_changing_score(rng: &mut grooph_measure::generator::Rng) -> Score {
+        let mut score = score_of(TimeSignature::FOUR_FOUR, 2 + rng.below(4));
+        score.set_start_bpm(60 + 10 * rng.below(10) as u32);
+        for idx in 1..score.len() {
+            let tempo = [None, Some(60), Some(90), Some(150)][rng.below(4)];
+            score.set_tempo_change(idx, tempo);
+        }
+        score
+    }
+
+    /// A random loop range of `score`.
+    fn random_range(score: &Score, rng: &mut grooph_measure::generator::Rng) -> Option<BarRange> {
+        let first = rng.below(score.len());
+        BarRange::new(first, first + rng.below(score.len() - first))
+    }
+
+    fn random_ramp(rng: &mut grooph_measure::generator::Rng) -> TempoRamp {
+        TempoRamp {
+            enabled: true,
+            target_bpm: [40, 200, 300][rng.below(3)],
+            step_bpm: 10 + 10 * rng.below(3) as u32,
+            every: 1,
+            ..TempoRamp::default()
+        }
+    }
+
+    #[test]
+    fn law_ramp_only_before_first_change_over_random_scores_and_ramps() {
+        use grooph_measure::generator::Rng;
+        for seed in 0..12 {
+            let mut rng = Rng::new(seed);
+            let score = random_changing_score(&mut rng);
+            let first_change = score.first_tempo_change();
+            let ramp = random_ramp(&mut rng);
+            let (_audio, mut source) =
+                started(&score, PlaybackOptions { ramp, ..Default::default() });
+            let (_, bars) = bars_heard(&mut source, score.len() + 2);
+            for (bar, played, len) in bars {
+                let bpm = 4.0 * 60.0 * f64::from(RATE) / len as f64;
+                assert!((19.9..=300.1).contains(&bpm), "seed {seed}, bar {bar}: {bpm}");
+                if first_change.is_some_and(|f| bar > f) {
+                    let written = f64::from(score.tempo_at(bar - 1));
+                    assert_samples(
+                        len,
+                        bar_samples(written),
+                        &format!("seed {seed}, bar {bar} at {played}"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn law_count_in_plays_first_loop_bar_over_random_loops() {
+        use grooph_measure::generator::Rng;
+        for seed in 0..12 {
+            let mut rng = Rng::new(seed);
+            let score = random_changing_score(&mut rng);
+            let range = random_range(&score, &mut rng);
+            let ramp = random_ramp(&mut rng);
+            let options = PlaybackOptions { count_in: true, ramp, range, ..Default::default() };
+            let (_audio, mut source) = started(&score, options);
+            let (count_in, bars) = bars_heard(&mut source, 1);
+            let first = range.map_or(0, |r| r.first());
+            assert_eq!(bars[0].0, first + 1, "seed {seed}");
+            let marking = f64::from(score.tempo_at(first));
+            assert_samples(count_in, bar_samples(marking), &format!("seed {seed}, count-in"));
+        }
+    }
+
+    #[test]
+    fn law_wrap_plays_first_loop_bar_ramped_over_random_loops_and_ramps() {
+        use grooph_measure::generator::Rng;
+        for seed in 0..12 {
+            let mut rng = Rng::new(seed);
+            let score = random_changing_score(&mut rng);
+            let range = random_range(&score, &mut rng);
+            let ramp = random_ramp(&mut rng);
+            let first = range.map_or(0, |r| r.first());
+            let loop_len = range.map_or(score.len(), |r| r.len());
+            let options = PlaybackOptions { ramp, range, ..Default::default() };
+            let (_audio, mut source) = started(&score, options);
+            let (_, bars) = bars_heard(&mut source, 3 * loop_len + 1);
+            let start = score.start_bpm();
+            let marking = f64::from(score.tempo_at(first));
+            let ramped = score.first_tempo_change().is_none_or(|f| first < f);
+            for &(bar, played, len) in bars.iter().filter(|&&(b, p, _)| b == first + 1 && p > 0) {
+                let scale = if ramped {
+                    f64::from(ramp.bpm_for_bar(start, played, loop_len)) / f64::from(start)
+                } else {
+                    1.0
+                };
+                assert_samples(
+                    len,
+                    bar_samples(marking * scale),
+                    &format!("seed {seed}, bar {bar} at {played}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn law_chords_follow_bar_tempo_over_random_scores() {
+        use grooph_measure::generator::Rng;
+        for seed in 0..12 {
+            let mut rng = Rng::new(seed);
+            let score = random_changing_score(&mut rng);
+            let options = PlaybackOptions {
+                chords: Some(ChordProgression::parse("C|F").unwrap()),
+                chord_pad: false,
+                ..Default::default()
+            };
+            let (mut audio, mut source) = started(&score, options);
+            audio.set_chord_midi(Some(Box::new(QuietSink)), 0, 100);
+            audio.update(&PlayerState::Playing, score.start_bpm(), &score, 0.0);
+            let (chords, notes) = chord_samples(&mut source, score.len());
+            let mut want = chords[0] as f64;
+            for (idx, &chord) in chords.iter().enumerate() {
+                assert_samples(chord, want, &format!("seed {seed}, chord of bar {}", idx + 1));
+                assert!(
+                    notes.iter().any(|&n| (n as f64 - chord as f64).abs() <= 2.0),
+                    "seed {seed}: no MIDI note at {chord}"
+                );
+                want += bar_samples(f64::from(score.tempo_at(idx)));
+            }
+        }
+    }
 }

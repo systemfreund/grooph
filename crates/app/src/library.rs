@@ -103,4 +103,22 @@ mod tests {
         assert_eq!(next_default_name("Pattern", names.into_iter()), "Pattern 4");
         assert_eq!(next_default_name("Rhythm", names.into_iter()), "Rhythm 1");
     }
+
+    /// A 2/4 score as the app saved it before scores had a start tempo.
+    const SCORE_BEFORE_TEMPOS: &str = r#"(measures:[{"time_signature":(beats:2,beat_unit:4),"voices":[{"beats":[(duration:Simple(Quarter),heads:[(instrument:Rhythm)]),(duration:Simple(Quarter),heads:[(instrument:Rhythm)])]}]}])"#;
+
+    #[test]
+    fn an_old_patterns_bpm_becomes_its_scores_start_tempo() {
+        let saved = format!(
+            "(patterns:[(id:4,name:\"Old\",score:{SCORE_BEFORE_TEMPOS},bpm:87)],next_id:5)"
+        );
+        let lib: PatternLibrary = ron::from_str(&saved).unwrap();
+        let pattern = lib.get(4).unwrap();
+        assert_eq!(pattern.score.start_bpm(), 87);
+        assert!(!pattern.score.has_tempo_changes());
+        // Saved again, the tempo is in the score alone.
+        let resaved = ron::to_string(&lib).unwrap();
+        assert!(!resaved.contains("bpm:87"), "{resaved}");
+        assert!(resaved.contains("start_bpm:87"), "{resaved}");
+    }
 }

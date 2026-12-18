@@ -134,6 +134,11 @@ pub enum NotationError {
     /// Brackets that do not hold exactly one tuplet group, e.g. `[t8 t8 q]`
     /// or an unclosed `[`.
     InvalidBrackets { at: Place, token: String },
+    /// A tempo (`♩=96`, `q=96`) that is not a whole number from 20 to 300 (#385).
+    InvalidTempo { at: Place, token: String },
+    /// A tempo after a beat of the measure, or in a voice other than the
+    /// first (#385).
+    MisplacedTempo { at: Place, token: String },
 }
 
 impl Display for NotationError {
@@ -186,6 +191,15 @@ impl Display for NotationError {
                 f,
                 "{at}: '{token}' - brackets hold one whole tuplet group of two or more notes of one ratio, e.g. [t4 t8]"
             ),
+            InvalidTempo { at, token } => write!(
+                f,
+                "{at}: tempo '{token}' - a tempo is ♩= or q= and a whole number from {} to {}",
+                crate::tempo::MIN_BPM,
+                crate::tempo::MAX_BPM
+            ),
+            MisplacedTempo { at, token } => {
+                write!(f, "{at}: tempo '{token}' must come before the first beat of the measure")
+            }
         }
     }
 }
@@ -574,6 +588,18 @@ pub fn parse_score(input: &str) -> Result<Score, NotationError> {
         score.staff = StaffKind::Kit;
     }
     Ok(score)
+}
+
+/// [`parse_score`], and the tempo bar 1 states (`♩=96` or `q=96`), if any:
+/// a link tells "no tempo written" from "♩=120" by it (#385).
+pub fn parse_score_stated(_input: &str) -> Result<(Score, Option<u32>), NotationError> {
+    unimplemented!("#385: tempo changes in the text notation")
+}
+
+/// [`format_score`] with the start tempo written as `♩=` in bar 1, after its
+/// time signature, as Score links carry it (#385).
+pub fn format_score_with_tempo(_score: &Score) -> Option<String> {
+    unimplemented!("#385: tempo changes in the text notation")
 }
 
 /// The token that puts a score without notes of the kit on the kit's staff.
@@ -1148,5 +1174,130 @@ mod tests {
         let score = parse_score("6/8 e e e q.").unwrap();
         assert_eq!(beats_of(&score, 0).len(), 4);
         assert_eq!(format_score(&score).unwrap(), "6/8 e e e q.");
+    }
+
+    // #385: tempo changes in the text notation.
+
+    fn tempo_changes(score: &Score) -> Vec<Option<u32>> {
+        (0..score.len()).map(|i| score.tempo_change(i)).collect()
+    }
+
+    #[test]
+    fn a_bar_one_tempo_before_or_after_the_meter_is_the_start_tempo_not_a_change() {
+        for text in ["4/4 ♩=96 q q q q", "♩=96 4/4 q q q q"] {
+            let score = parse_score(text).unwrap();
+            assert_eq!(score.start_bpm(), 96, "{text}");
+            assert_eq!(tempo_changes(&score), [None], "{text}");
+        }
+    }
+
+    #[test]
+    fn q_equals_reads_as_a_tempo_like_the_quarter_mark() {
+        let score = parse_score("3/4 q=80 q q q | q=100 q q q").unwrap();
+        assert_eq!(score.start_bpm(), 80);
+        assert_eq!(tempo_changes(&score), [None, Some(100)]);
+    }
+
+    #[test]
+    fn a_tempo_in_a_later_bar_is_a_change_written_before_or_after_its_meter() {
+        let score = parse_score("4/4 q q q q | 3/4 ♩=120 q q q | ♩=90 2/4 q q").unwrap();
+        assert_eq!(tempo_changes(&score), [None, Some(120), Some(90)]);
+    }
+
+    #[test]
+    fn tempos_out_of_range_or_not_whole_are_errors_naming_the_bar() {
+        for token in ["♩=19", "♩=301", "♩=9.5", "♩=", "q=abc"] {
+            let text = format!("4/4 q q q q | {token} q q q q");
+            match parse_score(&text) {
+                Err(NotationError::InvalidTempo { at, token: t }) => {
+                    assert_eq!(at, Place::measure(2), "{text}");
+                    assert_eq!(t, token, "{text}");
+                }
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_tempo_after_a_beat_or_in_a_lower_voice_is_misplaced() {
+        for text in ["4/4 q ♩=96 q q q", "4/4 q q q q ; ♩=96 h h"] {
+            assert!(
+                matches!(parse_score(text), Err(NotationError::MisplacedTempo { .. })),
+                "{text}: {:?}",
+                parse_score(text)
+            );
+        }
+    }
+
+    #[test]
+    fn a_change_equal_to_the_one_before_in_the_text_is_dropped() {
+        let score = parse_score("4/4 q q q q | ♩=120 q q q q | ♩=120 q q q q").unwrap();
+        assert_eq!(tempo_changes(&score), [None, Some(120), None]);
+    }
+
+    #[test]
+    fn parse_score_stated_tells_a_missing_bar_one_tempo_from_a_written_one() {
+        assert_eq!(parse_score_stated("4/4 q q q q").unwrap().1, None);
+        assert_eq!(parse_score_stated("4/4 ♩=120 q q q q").unwrap().1, Some(120));
+        assert_eq!(parse_score_stated("4/4 q q q q | ♩=90 q q q q").unwrap().1, None);
+    }
+
+    #[test]
+    fn format_with_tempo_states_the_start_tempo_always_and_changes_only_where_they_change() {
+        let canonical = "3/4 ♩=96 q q q | ♩=120 q q q | q q q | 4/4 ♩=90 q q q q";
+        assert_eq!(format_score_with_tempo(&parse_score(canonical).unwrap()).unwrap(), canonical);
+        let plain = parse_score("4/4 q q q q | q q q q").unwrap();
+        assert_eq!(format_score_with_tempo(&plain).unwrap(), "4/4 ♩=120 q q q q | q q q q");
+    }
+
+    #[test]
+    fn format_score_writes_the_changes_but_not_the_start_tempo() {
+        let score = parse_score("4/4 ♩=96 q q q q | ♩=120 q q q q").unwrap();
+        assert_eq!(format_score(&score).unwrap(), "4/4 q q q q | ♩=120 q q q q");
+    }
+
+    /// A random score from the generator, in a random meter.
+    fn random_score(rng: &mut crate::generator::Rng) -> Score {
+        use crate::generator::{GeneratorSettings, generate_score};
+        let meters =
+            [TimeSignature::FOUR_FOUR, TimeSignature::THREE_FOUR, TimeSignature::SIX_EIGHT];
+        let settings = GeneratorSettings {
+            time_signature: meters[rng.below(meters.len())],
+            bars: 1 + rng.below(6),
+            ..GeneratorSettings::default()
+        };
+        generate_score(&settings, rng).unwrap()
+    }
+
+    #[test]
+    fn law_notation_roundtrip_over_random_scores() {
+        use crate::generator::Rng;
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let mut score = random_score(&mut rng);
+            score.set_start_bpm(20 + rng.below(281) as u32);
+            for idx in 1..score.len() {
+                let tempo = [None, None, Some(80), Some(120), Some(160)][rng.below(5)];
+                score.set_tempo_change(idx, tempo);
+            }
+            let text = format_score_with_tempo(&score).unwrap();
+            let back = parse_score(&text).unwrap();
+            assert_eq!(back, score, "seed {seed}: {text}");
+            assert_eq!(back.start_bpm(), score.start_bpm(), "seed {seed}: {text}");
+            assert_eq!(format_score_with_tempo(&back).unwrap(), text, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn law_format_without_changes_unchanged_over_random_scores() {
+        use crate::generator::Rng;
+        for seed in 0..40 {
+            let score = random_score(&mut Rng::new(seed));
+            let text = format_score(&score).unwrap();
+            assert!(!text.contains('♩') && !text.contains("q="), "seed {seed}: {text}");
+            let back = parse_score(&text).unwrap();
+            assert!(back.same_beats(&score), "seed {seed}: {text}");
+            assert_eq!(format_score(&back).unwrap(), text, "seed {seed}");
+        }
     }
 }

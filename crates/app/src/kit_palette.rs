@@ -302,7 +302,7 @@ impl Grooph {
     /// meter (an undoable change), and edit it: a drum groove with its two
     /// voices of rests on the kit's staff, or a bar of rests on the one line.
     pub(crate) fn new_score(&mut self, staff: StaffKind) {
-        self.stop_transport();
+        self.stop_transport(crate::StopReason::Other);
         self.show_document(Document::Score);
         let ts = self.current_measure().time_signature();
         let score = match staff {

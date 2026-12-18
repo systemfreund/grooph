@@ -1655,4 +1655,174 @@ mod tests {
         assert_eq!(parse("r=q+q+q+q").chords, None);
         assert!(parse_query("chords=").unwrap_err().contains("chord"));
     }
+
+    // #385: the start tempo and the tempo changes of a score.
+
+    fn opened_score(query: &str) -> (SharedLink, Score) {
+        let link = parse_query(query).unwrap().unwrap();
+        let Some(LinkContent::Score(score)) = link.content.clone() else {
+            panic!("{query} opens no score")
+        };
+        (link, score)
+    }
+
+    #[test]
+    fn a_score_tab_link_writes_its_start_tempo_in_bar_one_and_no_bpm() {
+        let mut score = parse_score("4/4 q q q q | q q q q").unwrap();
+        score.set_start_bpm(96);
+        score.set_tempo_change(1, Some(120));
+        let link = SharedLink {
+            content: Some(LinkContent::Score(score)),
+            score_tab: true,
+            ..SharedLink::default()
+        };
+        assert_eq!(
+            link.to_url("/").unwrap(),
+            "/?v=2&r=4/4+%E2%99%A9%3D96+q+q+q+q+%7C+%E2%99%A9%3D120+q+q+q+q&p=score"
+        );
+    }
+
+    #[test]
+    fn a_score_tab_links_bpm_is_folded_into_its_start_tempo() {
+        let score = parse_score("4/4 q q q q").unwrap();
+        let link = SharedLink {
+            bpm: Some(90),
+            content: Some(LinkContent::Score(score)),
+            score_tab: true,
+            ..SharedLink::default()
+        };
+        let url = link.to_url("/").unwrap();
+        assert_eq!(url, "/?v=2&r=4/4+%E2%99%A9%3D90+q+q+q+q&p=score");
+    }
+
+    #[test]
+    fn a_practice_link_keeps_its_bpm_and_todays_rhythm() {
+        let score = parse_score("4/4 q q q q").unwrap();
+        let link = SharedLink {
+            bpm: Some(90),
+            content: Some(LinkContent::Score(score)),
+            ..SharedLink::default()
+        };
+        assert_eq!(link.to_url("/").unwrap(), "/?v=2&bpm=90&r=4/4+q+q+q+q");
+        let (link, score) = opened_score("v=2&bpm=90&r=4/4+q+q+q+q");
+        assert_eq!(link.bpm, Some(90));
+        assert_eq!(score.start_bpm(), 90);
+    }
+
+    #[test]
+    fn a_bar_one_tempo_opens_as_the_start_tempo_and_the_links_bpm() {
+        let (link, score) = opened_score("v=2&r=4/4+%E2%99%A9%3D96+q+q+q+q+%7C+q=120+h+h&p=score");
+        assert_eq!(link.bpm, Some(96));
+        assert_eq!(score.start_bpm(), 96);
+        assert_eq!(score.tempo_change(0), None);
+        assert_eq!(score.tempo_change(1), Some(120));
+    }
+
+    #[test]
+    fn bpm_wins_over_a_bar_one_tempo() {
+        let (link, score) = opened_score("v=2&bpm=80&r=4/4+%E2%99%A9%3D96+q+q+q+q");
+        assert_eq!(link.bpm, Some(80));
+        assert_eq!(score.start_bpm(), 80);
+    }
+
+    #[test]
+    fn a_link_with_neither_tempo_opens_at_120_and_says_no_bpm() {
+        let (link, score) = opened_score("v=2&r=4/4+q+q+q+q");
+        assert_eq!(link.bpm, None);
+        assert_eq!(score.start_bpm(), DEFAULT_BPM);
+        assert!(!score.has_tempo_changes());
+    }
+
+    #[test]
+    fn a_version_1_bpm_is_converted_before_it_becomes_the_start_tempo() {
+        let (link, score) = opened_score("bpm=140&r=7/8+e+e+e+e+e+e+e");
+        assert_eq!(link.bpm, Some(70));
+        assert_eq!(score.start_bpm(), 70);
+    }
+
+    #[test]
+    fn a_bar_one_tempo_counts_quarters_also_in_a_version_1_link() {
+        let (link, score) = opened_score("r=7/8+%E2%99%A9%3D96+e+e+e+e+e+e+e");
+        assert_eq!(link.bpm, Some(96));
+        assert_eq!(score.start_bpm(), 96);
+    }
+
+    #[test]
+    fn a_tempo_out_of_range_in_a_link_is_an_error_naming_the_bar() {
+        let error = parse_query("v=2&r=4/4+q+q+q+q+%7C+%E2%99%A9%3D301+q+q+q+q").unwrap_err();
+        assert!(error.contains("measure 2: tempo '♩=301'"), "{error}");
+    }
+
+    #[test]
+    fn describe_names_the_tempo_changes_and_the_start_tempo() {
+        let (link, _) =
+            opened_score("v=2&r=4/4+%E2%99%A9%3D96+q+q+q+q+%7C+%E2%99%A9%3D120+h+h&p=score");
+        let text = describe(&link);
+        assert!(text.contains("at 96 BPM"), "{text}");
+        assert!(text.contains("tempo changes at bar 2: ♩=120"), "{text}");
+    }
+
+    /// `random_score` with a random start tempo and random changes.
+    fn random_tempo_score(rng: &mut Rng) -> Score {
+        let mut score = random_score(rng);
+        score.set_start_bpm(MIN_BPM + rng.below((MAX_BPM - MIN_BPM + 1) as usize) as u32);
+        for idx in 1..score.len() {
+            if rng.chance(0.5) {
+                score.set_tempo_change(idx, Some(MIN_BPM + rng.below(281) as u32));
+            }
+        }
+        score
+    }
+
+    #[test]
+    fn law_link_roundtrip_over_random_scores_and_pages() {
+        let mut rng = Rng::new(385);
+        for i in 0..200 {
+            let score_tab = rng.chance(0.5);
+            let mut score = random_tempo_score(&mut rng);
+            if !score_tab {
+                // Practice never holds changes.
+                score = Score::new(
+                    score.into_measures().into_iter().map(Measure::without_tempo_change).collect(),
+                );
+            }
+            let bpm = MIN_BPM + rng.below(281) as u32;
+            let link = SharedLink {
+                bpm: (!score_tab).then_some(bpm),
+                content: Some(LinkContent::Score(score.clone())),
+                score_tab,
+                ..SharedLink::default()
+            };
+            let url = link.to_url("/").unwrap();
+            let (back, opened) = opened_score(url.strip_prefix("/?").unwrap());
+            let context = format!("score {i}: {url}");
+            assert!(opened.measures() == score.measures(), "{context}");
+            if score_tab {
+                assert_eq!(opened.start_bpm(), score.start_bpm(), "{context}");
+                assert_eq!(back.bpm, Some(score.start_bpm()), "{context}");
+                assert!(!url.contains("bpm="), "{context}");
+            } else {
+                assert_eq!(back.bpm, Some(bpm), "{context}");
+                assert_eq!(opened.start_bpm(), bpm, "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn law_bpm_param_wins_over_random_tempos_and_versions() {
+        let mut rng = Rng::new(0x385);
+        for _ in 0..100 {
+            let ts = [TimeSignature::FOUR_FOUR, TimeSignature::SEVEN_EIGHT][rng.below(2)];
+            let beats = if ts == TimeSignature::FOUR_FOUR { "q+q+q+q" } else { "e+e+e+e+e+e+e" };
+            let stated = MIN_BPM + rng.below(281) as u32;
+            let bpm = MIN_BPM + rng.below(281) as u32;
+            let version = 1 + rng.below(2) as u32;
+            let query = format!("v={version}&bpm={bpm}&r={ts}+%E2%99%A9%3D{stated}+{beats}");
+            let want = if version == 1 { quarter_bpm(bpm, ts) } else { bpm };
+            let (link, score) = opened_score(&query);
+            assert_eq!(link.bpm, Some(want), "{query}");
+            assert_eq!(score.start_bpm(), want, "{query}");
+            assert!(!score.has_tempo_changes(), "{query}");
+        }
+    }
 }

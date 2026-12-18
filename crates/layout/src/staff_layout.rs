@@ -2272,6 +2272,55 @@ mod tests {
         let staff = build_staff_layout(&triplets, &on);
         assert!(staff.placed(0).unwrap().layout().notes.iter().all(|n| !n.hidden));
     }
+    /// Each row's height, from the top of its rect.
+    fn row_heights(layout: &StaffLayout) -> Vec<f32> {
+        layout.systems.iter().map(|s| s.rect.height()).collect()
+    }
+
+    /// Eight bars of quarters, laid out four rows of two bars each.
+    fn eight_bars() -> (Score, StaffOpts) {
+        let text = ["4/4 q q q q"; 8].join(" | ");
+        let score = grooph_measure::notation::parse_score(&text).unwrap();
+        let o = opts(20.0, Rect::from_min_size(Pos2::ZERO, egui::vec2(420.0, 2000.0)));
+        (score, o)
+    }
+
+    #[test]
+    fn a_row_with_a_tempo_change_gets_room_for_its_mark_above() {
+        let (mut score, o) = eight_bars();
+        let plain = build_staff_layout(&score, &o);
+        assert!(plain.systems.len() > 1);
+        let second_row = plain.systems[1].measures[0].measure_idx;
+        score.set_tempo_change(second_row, Some(96));
+        let marked = build_staff_layout(&score, &o);
+        let (before, after) = (row_heights(&plain), row_heights(&marked));
+        assert!(after[1] > before[1], "{before:?} → {after:?}");
+        assert_eq!(after[0], before[0]);
+    }
+
+    #[test]
+    fn law_row_height_without_marks_over_random_changes() {
+        let mut rng = grooph_measure::generator::Rng::new(385);
+        let (plain_score, o) = eight_bars();
+        let plain = build_staff_layout(&plain_score, &o);
+        for _ in 0..20 {
+            let mut score = plain_score.clone();
+            for idx in 1..score.len() {
+                if rng.chance(0.2) {
+                    score.set_tempo_change(idx, Some(40 + rng.below(200) as u32));
+                }
+            }
+            let marked = build_staff_layout(&score, &o);
+            assert_eq!(marked.systems.len(), plain.systems.len());
+            for (row, (with, without)) in marked.systems.iter().zip(&plain.systems).enumerate() {
+                let changes =
+                    with.measures.iter().any(|m| score.tempo_change(m.measure_idx).is_some());
+                if !changes {
+                    assert_eq!(with.rect.height(), without.rect.height(), "row {row}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

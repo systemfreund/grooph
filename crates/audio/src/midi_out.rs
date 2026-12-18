@@ -102,7 +102,7 @@ struct Anchor {
 }
 
 /// `(kind, note, sample)` of a record.
-fn decode(record: u64) -> (u64, u8, u64) {
+pub(crate) fn decode(record: u64) -> (u64, u8, u64) {
     let kind = record & ((1 << KIND_BITS) - 1);
     let note = ((record >> KIND_BITS) & ((1 << NOTE_BITS) - 1)) as u8;
     (kind, note, record >> SAMPLE_SHIFT)
@@ -167,7 +167,7 @@ impl MidiRing {
     }
 
     /// Read the oldest record, if any.
-    fn pop(&self) -> Option<u64> {
+    pub(crate) fn pop(&self) -> Option<u64> {
         let tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Acquire);
         if tail == head {

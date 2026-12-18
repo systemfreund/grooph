@@ -142,7 +142,7 @@ impl Grooph {
     }
 
     pub(crate) fn start_calibration(&mut self, source: HitSource) {
-        self.stop_transport();
+        self.stop_transport(crate::StopReason::Other);
         self.playback_ctl.play_along.calibration = Some(Calibration {
             source,
             phase: CalibrationPhase::Running,
@@ -167,7 +167,7 @@ impl Grooph {
         let offset_ms = offset.round().clamp(-max, max) as f32;
         cal.phase = CalibrationPhase::Done { offset_ms, spread_ms: spread.round() as f32 };
         *self.playback_ctl.feedback.play_along.offset_ms_mut(cal.source) = offset_ms;
-        self.stop_transport();
+        self.stop_transport(crate::StopReason::Other);
     }
 
     /// Called when the transport stops: a run stopped before it finished is
@@ -281,7 +281,7 @@ impl Grooph {
         });
 
         match action {
-            Some(Action::Cancel) => self.stop_transport(),
+            Some(Action::Cancel) => self.stop_transport(crate::StopReason::Other),
             Some(Action::Close) => self.playback_ctl.play_along.calibration = None,
             Some(Action::Again) => self.start_calibration(source),
             Some(Action::Tap) if self.playback_ctl.transport_state == TransportState::Playing => {

@@ -1270,4 +1270,167 @@ mod tests {
         assert_eq!(get("2_2").as_deref(), Some("second"));
         assert_eq!(get("1").as_deref(), Some("old"));
     }
+
+    // #385: the Score's tempo is the score's start tempo.
+
+    /// The group `name:(…)` of a saved state's RON text.
+    fn group<'a>(saved: &'a str, name: &str) -> &'a str {
+        let start =
+            saved.find(&format!("{name}:(")).unwrap_or_else(|| panic!("no {name}: {saved}"));
+        let open = start + name.len() + 1;
+        let mut depth = 0;
+        for (i, c) in saved[open..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &saved[start..=open + i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("{name} is not closed: {saved}")
+    }
+
+    /// [`every_setting_changed`] as version 6 saved it, the three pages at
+    /// these tempos (Metronome, Practice, Score).
+    fn version_6_state([metronome, practice, score]: [u32; 3]) -> String {
+        let mut state = every_setting_changed();
+        state.metronome_playback.bpm = metronome;
+        state.practice_playback.bpm = practice;
+        state.score_playback.bpm = score;
+        let saved = ron::to_string(&state).unwrap();
+        // Version 6 saved the Score's tempo in its playback group.
+        let old_group = format!("score_playback:(bpm:{score},");
+        let saved = if saved.contains(&old_group) {
+            saved
+        } else {
+            saved.replacen("score_playback:(", &old_group, 1)
+        };
+        saved.replacen(&format!("version:{PERSISTED_STATE_VERSION}"), "version:6", 1)
+    }
+
+    #[test]
+    fn a_version_6_states_score_tempo_becomes_the_scores_start_tempo() {
+        let saved = version_6_state([103, 102, 88]);
+        assert!(saved.starts_with("(version:6,"), "{saved}");
+        let (s, backup) = restore(Some(&saved));
+        assert!(backup.is_none());
+        assert_eq!(s.version, 7);
+        assert_eq!(s.score_doc.score.start_bpm(), 88);
+        assert_eq!(s.metronome_playback.bpm, 103);
+        assert_eq!(s.practice_playback.bpm, 102);
+        let resaved = ron::to_string(&s).unwrap();
+        assert!(!group(&resaved, "score_playback").contains("bpm"), "{resaved}");
+    }
+
+    #[test]
+    fn a_version_5_states_one_tempo_is_every_pages_tempo_and_the_start_tempo() {
+        let (s, backup) = restore(Some(&version_5_state()));
+        assert!(backup.is_none());
+        assert_eq!(s.score_doc.score.start_bpm(), 93);
+        assert_eq!([s.metronome_playback.bpm, s.practice_playback.bpm], [93, 93]);
+    }
+
+    #[test]
+    fn a_version_3_states_tempo_becomes_the_scores_start_tempo() {
+        let (s, _) = restore(Some(STATE_V3));
+        let bpm = s.metronome_playback.bpm;
+        assert_eq!(s.practice_playback.bpm, bpm);
+        assert_eq!(s.score_doc.score.start_bpm(), bpm);
+    }
+
+    #[test]
+    fn the_scores_playback_group_saves_every_setting_but_the_tempo() {
+        let mut state = every_setting_changed();
+        state.score_playback.bpm = 71;
+        let saved = ron::to_string(&state).unwrap();
+        let score_group = group(&saved, "score_playback");
+        assert!(!score_group.contains("bpm"), "{score_group}");
+        for field in ["count_in:true", "percent:61", "on_bars:3", "target_bpm:140", "click:true"] {
+            assert!(score_group.contains(field), "{field}: {score_group}");
+        }
+        let (s, backup) = restore(Some(&saved));
+        assert!(backup.is_none());
+        let want = every_setting_changed().score_playback;
+        assert_eq!(s.score_playback.count_in, want.count_in);
+        assert_eq!(s.score_playback.swing, want.swing);
+        assert_eq!(s.score_playback.gap_click, want.gap_click);
+        assert_eq!(s.score_playback.tempo_ramp, want.tempo_ramp);
+        assert_eq!(
+            (s.score_playback.click, s.score_playback.metronome_click),
+            (want.click, want.metronome_click)
+        );
+    }
+
+    /// A one-bar score as saved before scores had a start tempo.
+    const OLD_SCORE: &str = r#"(measures:[{"time_signature":(beats:2,beat_unit:4),"voices":[{"beats":[(duration:Simple(Quarter),heads:[(instrument:Rhythm)]),(duration:Simple(Quarter),heads:[(instrument:Rhythm)])]}]}])"#;
+
+    /// Random tempos of the three pages, and a random version to save as.
+    fn random_tempos(rng: &mut grooph_measure::generator::Rng) -> [u32; 3] {
+        [0; 3].map(|_| 20 + rng.below(281) as u32)
+    }
+
+    #[test]
+    fn law_score_tempo_stored_once_over_random_states() {
+        let mut rng = grooph_measure::generator::Rng::new(385);
+        for _ in 0..30 {
+            let [metronome, practice, score] = random_tempos(&mut rng);
+            let mut state = every_setting_changed();
+            state.metronome_playback.bpm = metronome;
+            state.practice_playback.bpm = practice;
+            state.score_playback.bpm = score;
+            let saved = ron::to_string(&state).unwrap();
+            assert!(!group(&saved, "score_playback").contains("bpm"), "{saved}");
+            let (restored, _) = restore(Some(&saved));
+            let resaved = ron::to_string(&restored).unwrap();
+            assert!(!group(&resaved, "score_playback").contains("bpm"), "{resaved}");
+            let start = restored.score_doc.score.start_bpm();
+            assert!(
+                group(&resaved, "score_doc").contains(&format!("start_bpm:{start}")),
+                "{resaved}"
+            );
+        }
+    }
+
+    #[test]
+    fn law_migration_carries_tempo_over_random_old_states() {
+        let mut rng = grooph_measure::generator::Rng::new(0x385);
+        for _ in 0..30 {
+            let tempos = random_tempos(&mut rng);
+            let [metronome, practice, score] = tempos;
+            let (s, backup) = restore(Some(&version_6_state(tempos)));
+            assert!(backup.is_none(), "{tempos:?}");
+            assert_eq!(s.score_doc.score.start_bpm(), score, "{tempos:?}");
+            assert_eq!((s.metronome_playback.bpm, s.practice_playback.bpm), (metronome, practice));
+            // Version 5: one tempo for all.
+            let v5 = version_5_state().replace("bpm:93", &format!("bpm:{score}"));
+            let (s, _) = restore(Some(&v5));
+            assert_eq!(s.score_doc.score.start_bpm(), score, "v5 {score}");
+            assert_eq!((s.metronome_playback.bpm, s.practice_playback.bpm), (score, score));
+            // An old pattern opens at its tempo.
+            let old = format!(
+                "(patterns:[(id:0,name:\"Old\",score:{OLD_SCORE},bpm:{practice})],next_id:1)"
+            );
+            let lib: crate::library::PatternLibrary = ron::from_str(&old).unwrap();
+            assert_eq!(lib.patterns[0].score.start_bpm(), practice, "{old}");
+        }
+    }
+
+    #[test]
+    fn law_migration_idempotent_over_random_old_states() {
+        let mut rng = grooph_measure::generator::Rng::new(0x3850);
+        for _ in 0..30 {
+            let tempos = random_tempos(&mut rng);
+            let v5 = version_5_state().replace("bpm:93", &format!("bpm:{}", tempos[2]));
+            for old in [version_6_state(tempos), v5, STATE_V3.to_owned()] {
+                let once = ron::to_string(&restore(Some(&old)).0).unwrap();
+                let (again, backup) = restore(Some(&once));
+                assert!(backup.is_none(), "{once}");
+                assert_eq!(ron::to_string(&again).unwrap(), once);
+            }
+        }
+    }
 }

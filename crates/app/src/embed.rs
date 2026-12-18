@@ -299,7 +299,7 @@ impl Grooph {
     /// toggle, which could start this one.
     fn stop_for_another_metronome(&mut self) {
         if self.playback_ctl.transport_state == TransportState::Playing {
-            self.stop_transport();
+            self.stop_transport(crate::StopReason::Other);
         }
     }
 

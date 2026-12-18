@@ -1071,6 +1071,18 @@ enum BarAction {
     Delete,
 }
 
+/// Whether the bar menu of `bar` (from 0) on `doc`'s page offers *Tempo
+/// change…* and *Remove tempo change* (#385): only in the Score tab, never on
+/// bar 1, the removal only on a bar with a change.
+#[cfg_attr(not(test), expect(dead_code, reason = "#385: the bar menu asks it once implemented"))]
+pub(crate) fn tempo_entries(
+    _doc: crate::documents::Document,
+    _bar: usize,
+    _has_change: bool,
+) -> (bool, bool) {
+    unimplemented!("#385: tempo changes in the bar menu")
+}
+
 /// The bar menu's entries: in the metronome's one bar only "Clear".
 #[derive(Clone, Copy)]
 struct BarMenu<'a> {
@@ -1970,5 +1982,21 @@ mod tests {
         let target =
             edit_cursor_target(&staff, cursor, EditFollow { view_height: 300.0, ..still }, still);
         assert_eq!(target, None);
+    }
+
+    #[test]
+    fn the_bar_menu_offers_tempo_changes_on_the_scores_later_bars_only() {
+        use super::tempo_entries;
+        use crate::documents::Document;
+        for bar in 1..4 {
+            assert_eq!(tempo_entries(Document::Score, bar, false), (true, false), "bar {bar}");
+            assert_eq!(tempo_entries(Document::Score, bar, true), (true, true), "bar {bar}");
+        }
+        assert_eq!(tempo_entries(Document::Score, 0, false), (false, false));
+        for doc in [Document::Practice, Document::Metronome] {
+            for bar in 0..3 {
+                assert_eq!(tempo_entries(doc, bar, false), (false, false), "{doc:?} bar {bar}");
+            }
+        }
     }
 }
