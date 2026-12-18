@@ -236,9 +236,16 @@ pub(crate) struct MidiState {
     pub(crate) output: Option<crate::midi_out::SharedOutput>,
     /// The output's ports as last listed.
     pub(crate) output_ports: Vec<grooph_midi::MidiOutPort>,
-    /// The channel (0 to 15) and velocity of the sink the audio has, `None`
+    /// The chord sink the audio has: its channel and velocity as sent, `None`
     /// while it has none. Reset when the audio is made anew.
     pub(crate) output_applied: Option<(u8, u8)>,
+    /// The drum setting the audio has (see [`crate::midi_out::DrumKey`]).
+    pub(crate) drum_applied: Option<crate::midi_out::DrumKey>,
+    /// The output the drum notes go to, when they have a port of their own
+    /// (see `MidiOutSettings::drum_port`). `None` where there is no output.
+    pub(crate) drum_output: Option<crate::midi_out::SharedOutput>,
+    /// Why the last drum port connect failed, shown in the picker.
+    pub(crate) drum_output_error: Option<String>,
     /// The saved port is to be connected once ports can be listed (on the web,
     /// after access is granted).
     pub(crate) output_pending: bool,
