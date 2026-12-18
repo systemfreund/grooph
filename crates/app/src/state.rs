@@ -244,6 +244,24 @@ pub(crate) struct MidiState {
     pub(crate) output_pending: bool,
     /// Why the last connect failed, shown in the picker.
     pub(crate) output_error: Option<String>,
+    /// The port the transport sync is received from (see `crate::transport_sync`),
+    /// `None` where there is no MIDI at all.
+    pub(crate) sync_input: Option<grooph_midi::MidiSyncInput>,
+    /// The sync ports as last listed: id and name.
+    pub(crate) sync_ports: Vec<(String, String)>,
+    /// When the sync ports were last listed, on the app clock.
+    pub(crate) sync_listed_at: f64,
+    /// The saved sync port is not there: the transport goes on at its last tempo.
+    pub(crate) sync_lost: bool,
+    /// Started by the device's transport, and not stopped since: the device
+    /// sets the playback (no count-in, the clock steers the cursor).
+    pub(crate) sync_following: bool,
+    /// A Continue came: the cursor moves to the device's position at the next frame.
+    pub(crate) sync_seek_now: bool,
+    /// The tempo ratio the audio runs at under the sync, if it is set.
+    pub(crate) sync_ratio: Option<f64>,
+    /// Why the last sync connect failed, shown in the picker.
+    pub(crate) sync_error: Option<String>,
 }
 
 /// Microphone hit input. Open only while it is needed: in use, the

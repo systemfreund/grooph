@@ -1671,6 +1671,11 @@ impl Grooph {
             self.refresh_midi_out();
             self.ui.dialogs.picker = Some(Picker::MidiOutput);
         }
+        if value_row(ui, "⏱   Sync from", &self.sync_label()).clicked() {
+            // The ports listed are the ones there are now, as for MIDI input.
+            self.sync_refresh(grooph_clock::now_seconds());
+            self.ui.dialogs.picker = Some(Picker::SyncFrom);
+        }
         if value_row(ui, "🎸   Chord style", &self.chord_style_label()).clicked() {
             self.ui.dialogs.picker = Some(Picker::ChordStyle);
         }

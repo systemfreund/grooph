@@ -41,11 +41,13 @@ mod songs_panel;
 mod staff_cache;
 mod state;
 mod style;
+mod sync_panel;
 #[cfg(test)]
 mod test_support;
 mod tokens;
 mod tool_palette;
 pub mod tools;
+mod transport_sync;
 mod undo;
 mod update_check;
 mod voicing_picker;
@@ -496,6 +498,8 @@ impl App for Grooph {
             }
         }
 
+        // The device's transport and clock first: they start, stop and steer the playback.
+        self.sync_frame(grooph_clock::now_seconds());
         let audio_state = self.audio_state();
 
         // If we should be playing audio but have no audio engine, try to create it (works after user gesture on iOS)
@@ -610,7 +614,8 @@ impl Grooph {
         }
         let generator = &self.editor.generator;
         PlaybackOptions {
-            count_in: self.tab_playback().count_in,
+            // A device's Start plays at once: no count-in.
+            count_in: self.tab_playback().count_in && !self.playback_ctl.midi.sync_following,
             // On the generator's grid: Practice's rhythm only.
             ghost_notes: (generator.config.ghost_notes && self.document() == Document::Practice)
                 .then_some(generator.config.settings.subdivision),
@@ -1537,6 +1542,27 @@ impl Grooph {
             let _ = input.connect(idx);
         }
 
+        // The transport sync's port, the saved one connected as the input's is.
+        let mut sync_input = if embed.is_some() {
+            None
+        } else {
+            match grooph_midi::MidiSyncInput::new() {
+                Ok(input) => Some(input),
+                Err(err) => {
+                    warn!("Failed to initialize MIDI sync input: {:?}", err);
+                    None
+                }
+            }
+        };
+        if let (Some(input), Some(port_id)) =
+            (sync_input.as_mut(), state.devices.sync_port_id.as_ref())
+        {
+            let _ = input.available_ports();
+            if let Some(idx) = input.find_port_index_by_id(port_id) {
+                let _ = input.connect(idx);
+            }
+        }
+
         // MIDI out: the saved port is reconnected at the first frame where
         // ports can be listed (see `Grooph::refresh_midi_out`).
         let midi_out_pending = state.devices.midi_out.port_id.is_some();
@@ -1606,6 +1632,14 @@ impl Grooph {
                     output_applied: None,
                     output_pending: midi_out_pending,
                     output_error: None,
+                    sync_input,
+                    sync_ports: Vec::new(),
+                    sync_listed_at: f64::NEG_INFINITY,
+                    sync_lost: false,
+                    sync_following: false,
+                    sync_seek_now: false,
+                    sync_ratio: None,
+                    sync_error: None,
                 },
                 mic: MicState::default(),
                 play_along: PlayAlongState::default(),

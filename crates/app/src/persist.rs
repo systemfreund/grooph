@@ -886,6 +886,29 @@ mod tests {
     }
 
     #[test]
+    fn the_sync_port_restores() {
+        let mut state = every_setting_changed();
+        state.devices.sync_port_id = Some("sync-9".into());
+        let saved = ron::to_string(&state).unwrap();
+        let (restored, backup) = restore(Some(&saved));
+        assert_eq!(restored.devices.sync_port_id.as_deref(), Some("sync-9"));
+        assert!(backup.is_none(), "a complete state is not backed up");
+    }
+
+    #[test]
+    fn a_state_saved_before_the_sync_port_restores_it_off() {
+        // The devices of a state saved before transport sync: no `sync_port_id`.
+        let saved = format!(
+            "(version:{PERSISTED_STATE_VERSION},devices:(latency_enabled:false,offset:0.042,midi_port_id:Some(\"port-7\"),drum_maps:{{}}))"
+        );
+        let (restored, backup) = restore(Some(&saved));
+        assert!(backup.is_none());
+        assert_eq!(restored.devices.sync_port_id, None);
+        assert_eq!(restored.devices.midi_port_id.as_deref(), Some("port-7"));
+        assert_eq!(restored.devices.midi_out, MidiOutSettings::default());
+    }
+
+    #[test]
     fn a_state_saved_before_chord_style_plays_the_chords_as_a_block() {
         // Saved before the chord settings: Block, with the spread at its default.
         let saved = format!("(version:{PERSISTED_STATE_VERSION},devices:(latency_enabled:false))");
