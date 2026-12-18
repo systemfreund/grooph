@@ -116,7 +116,7 @@ impl Grooph {
         ui.add(
             egui::Slider::new(&mut settings.latency_ms, 0.0..=200.0).suffix(" ms").text("Latency"),
         );
-        ui.weak("The output's buffer: the notes are sent this much ahead of the sound.");
+        ui.weak("A correction for the synth's delay: the notes are sent this much ahead.");
         ui.add_space(8.0);
         switch_row(ui, "Chord pad", &mut settings.chord_pad);
         close

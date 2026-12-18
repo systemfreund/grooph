@@ -134,8 +134,9 @@ pub(crate) struct MidiOutSettings {
     pub(crate) channel: u8,
     /// The velocity of the note-ons, 1 to 127.
     pub(crate) velocity: u8,
-    /// The delay (ms) from a note's sound on the audio output to the synth:
-    /// the notes are sent this much ahead. About the output's buffer.
+    /// A correction (ms) for the synth's delay: the notes are sent this much
+    /// ahead of the output's timing. Zero by default, as the output times
+    /// its notes by when its buffer plays.
     pub(crate) latency_ms: f32,
     /// Whether the chord pad (the chords the click sounds) plays. Off
     /// silences the pad only; the MIDI notes are sent either way.
@@ -144,7 +145,7 @@ pub(crate) struct MidiOutSettings {
 
 impl Default for MidiOutSettings {
     fn default() -> Self {
-        Self { port_id: None, channel: 1, velocity: 100, latency_ms: 20.0, chord_pad: true }
+        Self { port_id: None, channel: 1, velocity: 100, latency_ms: 0.0, chord_pad: true }
     }
 }
 
@@ -262,7 +263,7 @@ mod tests {
         assert_eq!(settings.port_id, None);
         assert_eq!(settings.channel, 1);
         assert_eq!(settings.velocity, 100);
-        assert_eq!(settings.latency_ms, 20.0);
+        assert_eq!(settings.latency_ms, 0.0);
         assert!(settings.chord_pad);
     }
 
