@@ -9,6 +9,8 @@ mod input;
 mod no_device;
 mod output;
 mod source;
+mod sync;
+mod transport;
 
 pub use error::{Error, Result};
 
@@ -17,6 +19,8 @@ pub type MidiError = Error;
 pub use input::{ClockSync, ClockSyncConfig, MidiClockState, MidiInput, MidiInputEvent};
 pub use output::{MidiOutPort, MidiOutput, TimedMidiSink};
 pub use source::MidiMessageSource;
+pub use sync::MidiSyncInput;
+pub use transport::{PULSES_PER_QUARTER, Transport};
 
 /// MIDI note number type (0-127)
 pub type MidiNote = u8;

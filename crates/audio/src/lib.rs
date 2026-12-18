@@ -364,6 +364,10 @@ pub struct Audio {
     pending_start: bool,
     /// [`PlaybackState::start_pending`].
     start_pending: Arc<AtomicBool>,
+    /// A cursor position to move to at the next update, see [`Audio::seek`].
+    pending_seek: Option<f64>,
+    /// [`PlaybackState::sync_tempo`].
+    sync_tempo: Arc<SyncTempo>,
     /// Updates left before the output device is tried again after it could
     /// not be opened.
     reopen_wait: u32,
@@ -407,11 +411,40 @@ pub enum PlayerState {
     Stopped,
 }
 
+/// The tempo the external transport sync sets: the cursor runs at this ratio
+/// to the score's tempo while it is set. Read by the audio thread every
+/// sample, written by the app; atomics, so no lock.
+#[derive(Default)]
+pub(crate) struct SyncTempo {
+    set: AtomicBool,
+    ratio: AtomicU64,
+}
+
+impl SyncTempo {
+    fn store(&self, ratio: Option<f64>) {
+        match ratio {
+            Some(ratio) => {
+                self.ratio.store(ratio.to_bits(), Ordering::Relaxed);
+                self.set.store(true, Ordering::Relaxed);
+            }
+            None => self.set.store(false, Ordering::Relaxed),
+        }
+    }
+
+    fn get(&self) -> Option<f64> {
+        self.set.load(Ordering::Relaxed).then(|| f64::from_bits(self.ratio.load(Ordering::Relaxed)))
+    }
+}
+
 struct PlaybackState {
     params: PlaybackParams,
     is_dirty: bool,
     // Live playback cursor in global ticks across the whole score loop.
     playback_tick: f64,
+    // When the published cursor's sample plays, and the sample one block
+    // later (app clock), when the output says so; see `buffer_playout`.
+    playback_playout: Option<f64>,
+    playback_playout_seek: Option<f64>,
     // Controls whether new tones are triggered and cursor advances
     playing_state: PlayerState,
     // Bar being played; `None` before the score starts (stopped, count-in).
@@ -428,6 +461,10 @@ struct PlaybackState {
     // Chord MIDI: the ring the audio thread writes, and whether it is on.
     midi_ring: Arc<MidiRing>,
     midi_on: bool,
+    // A cursor position to move to, see [`Audio::seek`]; taken by the audio thread.
+    seek: Option<f64>,
+    // The external tempo, see [`Audio::set_sync_tempo`].
+    sync_tempo: Arc<SyncTempo>,
     // Drum hits as MIDI too (see `Audio::set_chord_midi`); only with chord MIDI on.
     drum_midi_on: bool,
 }
@@ -505,10 +542,13 @@ impl Audio {
 
         let start_pending = Arc::new(AtomicBool::new(false));
         let midi_ring = Arc::new(MidiRing::new());
+        let sync_tempo = Arc::new(SyncTempo::default());
         let shared_state = Arc::new(Mutex::new(PlaybackState {
             params,
             is_dirty: false,
             playback_tick: 0.0,
+            playback_playout: None,
+            playback_playout_seek: None,
             playing_state: PlayerState::Stopped,
             bar: None,
             shift: 0.0,
@@ -516,6 +556,8 @@ impl Audio {
             start_pending: Arc::clone(&start_pending),
             midi_ring: Arc::clone(&midi_ring),
             midi_on: false,
+            seek: None,
+            sync_tempo: Arc::clone(&sync_tempo),
             drum_midi_on: false,
         }));
 
@@ -531,6 +573,8 @@ impl Audio {
             pending_shift: 0.0,
             pending_start: false,
             start_pending,
+            pending_seek: None,
+            sync_tempo,
             reopen_wait: 0,
             watchdog: Watchdog::default(),
             output_lost: false,
@@ -687,6 +731,7 @@ impl Audio {
         let same_plan = Arc::ptr_eq(&plan, &self.sent_plan) || *self.sent_plan == *plan;
         if self.pending_shift <= 0.0
             && !self.pending_start
+            && self.pending_seek.is_none()
             && same_plan
             && self.sent_state == *player_state
         {
@@ -709,11 +754,19 @@ impl Audio {
         }
         shared_state.playing_state = player_state.clone();
         shared_state.shift += self.pending_shift;
+        if let Some(tick) = self.pending_seek.take() {
+            shared_state.seek = Some(tick);
+            shared_state.playback_tick = tick;
+        }
         // The published cursor moves with the score right away, so the
         // app never reads the old position against the new score; stopped,
         // it reads the start, as the audio thread will publish.
         shared_state.playback_tick =
             if playing { (shared_state.playback_tick - self.pending_shift).max(0.0) } else { 0.0 };
+        // The tick moved, so its playout time is no longer the one it had:
+        // until the audio thread publishes the pair again, there is none.
+        shared_state.playback_playout = None;
+        shared_state.playback_playout_seek = None;
         shared_state.is_dirty = true;
         debug!("Shared state changed: {:?}", shared_state);
         drop(shared_state);
@@ -852,6 +905,20 @@ impl Audio {
         self.pending_start = true;
     }
 
+    /// Moves the cursor to `tick` (a tick of the score inside its loop) at
+    /// the next update, after a [`Audio::restart`] that comes with it: a play
+    /// that continues from a position starts there.
+    pub fn seek(&mut self, tick: f64) {
+        self.pending_seek = Some(tick);
+    }
+
+    /// The tempo the external transport sets: `Some(ratio)` runs the cursor at
+    /// `ratio` times the score's tempo, pausing the tempo ramp; `None` ends
+    /// it. The change takes effect on the next sample.
+    pub fn set_sync_tempo(&mut self, ratio: Option<f64>) {
+        self.sync_tempo.store(ratio);
+    }
+
     /// The score lost `ticks` from its front (endless mode dropped a played
     /// measure): the next [`Audio::update`] moves the cursor back by as much,
     /// together with the shorter score, so playback goes on without a skip.
@@ -903,6 +970,38 @@ impl Audio {
         try_lock(&self.shared_state)
             .map(|state| (state.playback_tick, state.params.plan.timing.total_loop_ticks()))
     }
+
+    /// The published cursor with the app-clock times its sample plays, read
+    /// together so that the tick and its times are from the same block.
+    pub fn playback_timed(&self) -> Option<TimedPosition> {
+        try_lock(&self.shared_state).map(|state| TimedPosition {
+            tick: state.playback_tick,
+            loop_ticks: state.params.plan.timing.total_loop_ticks(),
+            playout: state.playback_playout,
+            playout_seek: state.playback_playout_seek,
+        })
+    }
+}
+
+/// Blocks (of 1024 samples) after the published cursor's sample at which a
+/// seek takes effect. Measured on the device: a seek aimed one block after it
+/// put the first click after a Continue 18 ms late.
+pub const SEEK_BLOCKS: u64 = 2;
+
+/// The published cursor and the app-clock times at which it plays (see
+/// [`Audio::playback_timed`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimedPosition {
+    /// The cursor, in global ticks across the score loop.
+    pub tick: f64,
+    /// The loop's length in ticks.
+    pub loop_ticks: u64,
+    /// When the cursor's sample plays; `None` where the output gives no playout times.
+    pub playout: Option<f64>,
+    /// When a seek made now takes effect: two blocks (see [`SEEK_BLOCKS`]) after
+    /// the published sample, as the audio applies a seek at a block start
+    /// one block after the frame that asks for it.
+    pub playout_seek: Option<f64>,
 }
 
 /// Notices an output that stopped asking for samples.
@@ -1028,6 +1127,8 @@ struct MetronomeSource {
     /// The chord MIDI ring, and whether chord notes go out as MIDI.
     midi_ring: Arc<MidiRing>,
     midi_on: bool,
+    /// The external tempo, see [`Audio::set_sync_tempo`].
+    sync_tempo: Arc<SyncTempo>,
     /// Whether kit hits go out as MIDI too (see `Audio::set_chord_midi`).
     drum_midi_on: bool,
     /// The sample the buffer being rendered starts at, and the time it plays
@@ -1064,7 +1165,7 @@ impl MetronomeSource {
         allow(dead_code, reason = "only an output device makes a source")
     )]
     fn with_sample_rate(shared: Arc<Mutex<PlaybackState>>, sample_rate: u32) -> Self {
-        let (local_params, is_playing, starts, midi_ring, midi_on, drum_midi_on) = {
+        let (local_params, is_playing, starts, midi_ring, midi_on, sync_tempo, drum_midi_on) = {
             let state = lock(&shared);
             (
                 state.params.clone(),
@@ -1072,6 +1173,7 @@ impl MetronomeSource {
                 state.starts,
                 Arc::clone(&state.midi_ring),
                 state.midi_on,
+                Arc::clone(&state.sync_tempo),
                 state.drum_midi_on,
             )
         };
@@ -1096,6 +1198,7 @@ impl MetronomeSource {
             rendered: Arc::default(),
             midi_ring,
             midi_on,
+            sync_tempo,
             drum_midi_on,
             playout: None,
             held: [0; MAX_HELD],
@@ -1134,6 +1237,11 @@ impl MetronomeSource {
             } else {
                 0.0
             };
+            // The sample about to render is the one the cursor is for: its
+            // playout time, and the next block's, when the output gives them.
+            let now_sample = self.samples_processed as u64;
+            shared_state.playback_playout = self.playout_at(now_sample);
+            shared_state.playback_playout_seek = self.playout_at(now_sample + SEEK_BLOCKS * 1024);
             shared_state.bar = bar;
 
             trace!("Updating shared state. playback_tick={:?}", shared_state.playback_tick);
@@ -1141,6 +1249,7 @@ impl MetronomeSource {
     }
 
     fn update_local_state(&mut self) {
+        let mut seek_to = None;
         // Periodic check for updates (~20ms)
         if self.samples_processed.is_multiple_of(1024)
             && let Some(mut shared_state) = try_lock(&self.shared_state)
@@ -1177,9 +1286,16 @@ impl MetronomeSource {
                 );
                 self.gap.reset(self.local_params.seed ^ self.samples_processed as u64);
             }
+            seek_to = shared_state.seek.take();
             // Only once the score started over, so a frame that sees the flag
             // cleared sees the new start.
             shared_state.start_pending.store(false, Ordering::Relaxed);
+        }
+        // Once the score has started over (see above), a play that continues
+        // from a position moves there.
+        if let Some(tick) = seek_to {
+            self.release_held();
+            self.tick_source.seek(tick);
         }
     }
 }
@@ -1301,8 +1417,12 @@ impl MetronomeSource {
         Some(BarState { bar, muted, loop_len: self.tick_source.loop_len() })
     }
 
-    /// Ratio of the ramp tempo of the current bar to the score tempo.
+    /// Ratio of the tempo the cursor runs at to the score tempo. The external
+    /// tempo, while set, is the whole answer: the ramp is paused under it.
     fn tempo_scale(&self) -> f64 {
+        if let Some(ratio) = self.sync_tempo.get() {
+            return ratio;
+        }
         let params = &self.local_params.plan;
         if !params.ramp.enabled || params.bpm == 0 || self.tick_source.in_count_in() {
             return 1.0;
@@ -1416,13 +1536,17 @@ impl MetronomeSource {
     /// the buffer has one, else a plain anchor the pump times by its read.
     fn push_anchor(&self) {
         let sample = self.samples_processed as u64;
-        match self.playout {
-            Some((base, time)) if sample >= base => {
-                let at = time + (sample - base) as f64 / self.sample_rate as f64;
-                self.midi_ring.push_playout(sample, at);
-            }
-            _ => self.midi_ring.push(midi_out::anchor_record(sample)),
+        match self.playout_at(sample) {
+            Some(at) => self.midi_ring.push_playout(sample, at),
+            None => self.midi_ring.push(midi_out::anchor_record(sample)),
         }
+    }
+
+    /// When sample `sample` plays on the app clock, once the output has said
+    /// when its buffer plays (natively; `None` before, and on the web).
+    fn playout_at(&self, sample: u64) -> Option<f64> {
+        let (base, time) = self.playout?;
+        (sample >= base).then(|| time + (sample - base) as f64 / self.sample_rate as f64)
     }
 }
 
@@ -2167,5 +2291,139 @@ mod tests {
         assert_eq!(count_in_of(TimeSignature::new(7, 8)), [C, S, C, S, S, C, S]);
         assert_eq!(count_in_of(TimeSignature::SIX_EIGHT), [C, S, S, C, S, S]);
         assert_eq!(count_in_of(TimeSignature::FOUR_FOUR), [C, C, C, C]);
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+    use grooph_measure::click::meter_click_bar;
+    use grooph_measure::grid::DEFAULT_GRID;
+    use grooph_measure::{Score, TimeSignature};
+
+    const RATE: u32 = 48_000;
+
+    /// Four bars of 4/4 clicks (eight seconds at 120 bpm): no loop wrap in the tests.
+    fn four_bars() -> Score {
+        Score::new((0..4).map(|_| meter_click_bar(TimeSignature::FOUR_FOUR)).collect())
+    }
+
+    /// Whole blocks of samples: the published cursor is updated once per block.
+    const BLOCKS: usize = 47; // 47 * 1024 samples, about one second
+    const SAMPLES: usize = BLOCKS * 1024;
+
+    /// Ticks per quarter note of the score's grid.
+    fn ticks_per_quarter() -> f64 {
+        f64::from(DEFAULT_GRID.ticks_per_whole) / 4.0
+    }
+
+    /// A fresh engine at `bpm` plays `options` with the external `ratio`
+    /// for `samples` samples; returns the cursor afterwards.
+    fn cursor_after(bpm: u32, options: PlaybackOptions, ratio: Option<f64>, samples: usize) -> f64 {
+        let score = four_bars();
+        let mut audio = Audio::new(bpm).unwrap();
+        audio.skip_output = true;
+        audio.set_playback_options(options);
+        audio.set_sync_tempo(ratio);
+        audio.update(&PlayerState::Playing, bpm, &score, 0.0);
+        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
+        for _ in 0..samples {
+            source.next().unwrap();
+        }
+        // The cursor is published at the start of a sample's render: one more
+        // sample puts the count of `samples` into the published position.
+        source.next().unwrap();
+        audio.playback_position().unwrap().0
+    }
+
+    fn clicks() -> PlaybackOptions {
+        PlaybackOptions { played: Played::Clicks, ..Default::default() }
+    }
+
+    #[test]
+    fn the_external_tempo_scales_the_cursor() {
+        // About a second at 120 bpm is two beats; at twice the tempo, four.
+        let half = cursor_after(120, clicks(), None, SAMPLES);
+        let double = cursor_after(120, clicks(), Some(2.0), SAMPLES);
+        let want = SAMPLES as f64 / f64::from(RATE) * 2.0 * ticks_per_quarter();
+        assert!((half - want).abs() < 0.001 * want, "{half} vs {want}");
+        assert!((double - 2.0 * want).abs() < 0.001 * want, "{double} vs {}", 2.0 * want);
+    }
+
+    #[test]
+    fn the_external_tempo_pauses_the_ramp() {
+        // A ramp that would climb to 240 bpm, bar by bar: under an external
+        // tempo of 1.0 the cursor runs at the score's tempo all the time.
+        let ramp = TempoRamp {
+            enabled: true,
+            target_bpm: 240,
+            step_bpm: 120,
+            every: 1,
+            unit: RampUnit::Bars,
+            end: RampEnd::Hold,
+            keep_reached: false,
+        };
+        let ramped = PlaybackOptions { ramp, ..clicks() };
+        let steady = cursor_after(120, clicks(), None, 4 * SAMPLES);
+        let held = cursor_after(120, ramped.clone(), Some(1.0), 4 * SAMPLES);
+        assert!((held - steady).abs() < 0.001 * steady, "{held} vs {steady}");
+        // Without the external tempo the ramp does climb.
+        let climbing = cursor_after(120, ramped, None, 4 * SAMPLES);
+        assert!(climbing > 1.2 * steady, "{climbing} vs {steady}");
+    }
+
+    #[test]
+    fn a_seek_moves_the_cursor_to_its_tick() {
+        let score = four_bars();
+        let mut audio = Audio::new(120).unwrap();
+        audio.skip_output = true;
+        audio.set_playback_options(clicks());
+        audio.update(&PlayerState::Playing, 120, &score, 0.0);
+        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
+        for _ in 0..RATE {
+            source.next().unwrap();
+        }
+        let target = 3.0 * ticks_per_quarter();
+        audio.seek(target);
+        audio.update(&PlayerState::Playing, 120, &score, 1.0);
+        for _ in 0..1024 {
+            source.next().unwrap();
+        }
+        // The cursor is at the target after the seek, plus the 1024 samples rendered since.
+        let per_sample = 2.0 * ticks_per_quarter() / f64::from(RATE);
+        let cursor = audio.playback_position().unwrap().0;
+        assert!(cursor >= target - 1.0 && cursor <= target + 1024.0 * per_sample + 1.0, "{cursor}");
+    }
+
+    #[test]
+    fn a_play_that_continues_from_a_position_starts_there() {
+        let score = four_bars();
+        let mut audio = Audio::new(120).unwrap();
+        audio.skip_output = true;
+        audio.set_playback_options(clicks());
+        audio.update(&PlayerState::Playing, 120, &score, 0.0);
+        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
+        for _ in 0..RATE {
+            source.next().unwrap();
+        }
+        // Stop, then a play that restarts and seeks in the same frame.
+        audio.update(&PlayerState::Stopped, 120, &score, 1.0);
+        for _ in 0..1024 {
+            source.next().unwrap();
+        }
+        let target = 5.0 * ticks_per_quarter();
+        audio.restart();
+        audio.seek(target);
+        audio.update(&PlayerState::Playing, 120, &score, 1.1);
+        source.next().unwrap();
+        for _ in 0..2048 {
+            source.next().unwrap();
+        }
+        let cursor = audio.playback_position().unwrap().0;
+        assert!(
+            cursor >= target
+                && cursor < target + 2048.0 * 2.0 * ticks_per_quarter() / f64::from(RATE) + 1.0,
+            "{cursor} vs {target}"
+        );
     }
 }

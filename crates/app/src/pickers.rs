@@ -49,6 +49,7 @@ pub(crate) const SIDES: [(bool, &str); 2] = [(true, "Above"), (false, "Below")];
 pub(crate) enum Picker {
     /// The MIDI output the chords go to (More > MIDI out).
     MidiOutput,
+    SyncFrom,
     /// How the chords sound: held, or strummed (More > Chord style).
     ChordStyle,
     /// A songbook's song to play on the metronome (More > Songs).
@@ -498,6 +499,7 @@ impl Grooph {
                 Picker::Library => "Library",
                 Picker::Songs => "Songs",
                 Picker::MidiOutput => "MIDI out",
+                Picker::SyncFrom => "Sync from",
                 Picker::ChordStyle => "Chord style",
                 Picker::Mixer => "Mixer",
                 Picker::Settings => "Settings",
@@ -560,6 +562,7 @@ impl Grooph {
                 }
                 Picker::Songs => self.songs_panel(ui),
                 Picker::MidiOutput => self.midi_out_choices(ui),
+                Picker::SyncFrom => self.sync_choices(ui),
                 Picker::ChordStyle => self.chord_style_choices(ui),
                 Picker::Settings => {
                     self.settings_panel(ui);

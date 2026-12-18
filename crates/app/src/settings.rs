@@ -104,6 +104,9 @@ pub(crate) struct DeviceSettings {
     pub(crate) offset: f32,
     /// The MIDI input port played along on.
     pub(crate) midi_port_id: Option<String>,
+    /// The MIDI port the transport sync is received from (see
+    /// [`crate::transport_sync`]); `None` is Off.
+    pub(crate) sync_port_id: Option<String>,
     /// The custom drum maps, by device key (see [`crate::drum_map`]); a
     /// device without one plays by the built-in table.
     pub(crate) drum_maps: DrumMaps,
@@ -117,6 +120,7 @@ impl Default for DeviceSettings {
             latency_enabled: true,
             offset: 0.0,
             midi_port_id: None,
+            sync_port_id: None,
             drum_maps: DrumMaps::new(),
             midi_out: MidiOutSettings::default(),
         }
