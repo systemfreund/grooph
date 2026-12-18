@@ -1652,6 +1652,7 @@ impl Grooph {
                     sync_lost: false,
                     sync_following: false,
                     sync_seek_now: false,
+                    sync_settle_until: None,
                     sync_ratio: None,
                     sync_error: None,
                 },

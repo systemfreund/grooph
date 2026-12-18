@@ -265,6 +265,9 @@ pub(crate) struct MidiState {
     pub(crate) sync_following: bool,
     /// A Continue came: the cursor moves to the device's position at the next frame.
     pub(crate) sync_seek_now: bool,
+    /// Until when the cursor is settled onto the device's beats after a Start
+    /// or Continue (see `transport_sync::settle_step`); `None` once settled.
+    pub(crate) sync_settle_until: Option<f64>,
     /// The tempo ratio the audio runs at under the sync, if it is set.
     pub(crate) sync_ratio: Option<f64>,
     /// Why the last sync connect failed, shown in the picker.

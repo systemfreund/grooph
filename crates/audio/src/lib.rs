@@ -365,7 +365,7 @@ pub struct Audio {
     /// [`PlaybackState::start_pending`].
     start_pending: Arc<AtomicBool>,
     /// A cursor position to move to at the next update, see [`Audio::seek`].
-    pending_seek: Option<f64>,
+    pending_seek: Option<SeekTo>,
     /// [`PlaybackState::sync_tempo`].
     sync_tempo: Arc<SyncTempo>,
     /// Updates left before the output device is tried again after it could
@@ -441,10 +441,9 @@ struct PlaybackState {
     is_dirty: bool,
     // Live playback cursor in global ticks across the whole score loop.
     playback_tick: f64,
-    // When the published cursor's sample plays, and the sample one block
-    // later (app clock), when the output says so; see `buffer_playout`.
+    // When the published cursor's sample plays (app clock), when the output
+    // says so; see `buffer_playout`.
     playback_playout: Option<f64>,
-    playback_playout_seek: Option<f64>,
     // Controls whether new tones are triggered and cursor advances
     playing_state: PlayerState,
     // Bar being played; `None` before the score starts (stopped, count-in).
@@ -462,7 +461,11 @@ struct PlaybackState {
     midi_ring: Arc<MidiRing>,
     midi_on: bool,
     // A cursor position to move to, see [`Audio::seek`]; taken by the audio thread.
-    seek: Option<f64>,
+    seek: Option<SeekTo>,
+    // Seeks handed over, and seeks the audio thread has applied, as of the
+    // published cursor. A seek is in flight while they differ.
+    seeks_requested: u64,
+    seeks_applied: u64,
     // The external tempo, see [`Audio::set_sync_tempo`].
     sync_tempo: Arc<SyncTempo>,
     // Drum hits as MIDI too (see `Audio::set_chord_midi`); only with chord MIDI on.
@@ -548,7 +551,6 @@ impl Audio {
             is_dirty: false,
             playback_tick: 0.0,
             playback_playout: None,
-            playback_playout_seek: None,
             playing_state: PlayerState::Stopped,
             bar: None,
             shift: 0.0,
@@ -557,6 +559,8 @@ impl Audio {
             midi_ring: Arc::clone(&midi_ring),
             midi_on: false,
             seek: None,
+            seeks_requested: 0,
+            seeks_applied: 0,
             sync_tempo: Arc::clone(&sync_tempo),
             drum_midi_on: false,
         }));
@@ -754,9 +758,12 @@ impl Audio {
         }
         shared_state.playing_state = player_state.clone();
         shared_state.shift += self.pending_shift;
-        if let Some(tick) = self.pending_seek.take() {
-            shared_state.seek = Some(tick);
-            shared_state.playback_tick = tick;
+        if let Some(seek) = self.pending_seek.take() {
+            // A seek not yet taken by the audio thread is replaced, not queued.
+            if shared_state.seek.replace(seek).is_none() {
+                shared_state.seeks_requested += 1;
+            }
+            shared_state.playback_tick = seek.tick;
         }
         // The published cursor moves with the score right away, so the
         // app never reads the old position against the new score; stopped,
@@ -766,7 +773,6 @@ impl Audio {
         // The tick moved, so its playout time is no longer the one it had:
         // until the audio thread publishes the pair again, there is none.
         shared_state.playback_playout = None;
-        shared_state.playback_playout_seek = None;
         shared_state.is_dirty = true;
         debug!("Shared state changed: {:?}", shared_state);
         drop(shared_state);
@@ -909,7 +915,16 @@ impl Audio {
     /// the next update, after a [`Audio::restart`] that comes with it: a play
     /// that continues from a position starts there.
     pub fn seek(&mut self, tick: f64) {
-        self.pending_seek = Some(tick);
+        self.pending_seek = Some(SeekTo { tick, at: None });
+    }
+
+    /// Moves the cursor to where the score is at app time `at`, at the next
+    /// update (as [`Audio::seek`]): `tick` is the score's tick at `at`. Where
+    /// the output gives playout times, the cursor lands on the tick at the
+    /// playout of the block the seek applies at, so the score stays on the
+    /// clock across the block lag. See [`Audio::playback_timed`].
+    pub fn seek_at(&mut self, tick: f64, at: f64) {
+        self.pending_seek = Some(SeekTo { tick, at: Some(at) });
     }
 
     /// The tempo the external transport sets: `Some(ratio)` runs the cursor at
@@ -978,17 +993,20 @@ impl Audio {
             tick: state.playback_tick,
             loop_ticks: state.params.plan.timing.total_loop_ticks(),
             playout: state.playback_playout,
-            playout_seek: state.playback_playout_seek,
+            seek_pending: state.seeks_requested > state.seeks_applied,
         })
     }
 }
 
-/// Blocks (of 1024 samples) after the published cursor's sample at which a
-/// seek takes effect. Measured on the device: a seek aimed one block after it
-/// put the first click after a Continue 18 ms late.
-pub const SEEK_BLOCKS: u64 = 2;
+/// A cursor position to move to: `tick`, and the app-clock time it is the
+/// position at, when known (see [`Audio::seek_at`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SeekTo {
+    tick: f64,
+    at: Option<f64>,
+}
 
-/// The published cursor and the app-clock times at which it plays (see
+/// The published cursor and the app-clock time at which it plays (see
 /// [`Audio::playback_timed`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimedPosition {
@@ -998,10 +1016,9 @@ pub struct TimedPosition {
     pub loop_ticks: u64,
     /// When the cursor's sample plays; `None` where the output gives no playout times.
     pub playout: Option<f64>,
-    /// When a seek made now takes effect: two blocks (see [`SEEK_BLOCKS`]) after
-    /// the published sample, as the audio applies a seek at a block start
-    /// one block after the frame that asks for it.
-    pub playout_seek: Option<f64>,
+    /// Whether a seek is handed over but not applied yet: the cursor then
+    /// still moves on from where it was.
+    pub seek_pending: bool,
 }
 
 /// Notices an output that stopped asking for samples.
@@ -1134,6 +1151,8 @@ struct MetronomeSource {
     /// The sample the buffer being rendered starts at, and the time it plays
     /// (app clock), when the output says so: see [`MetronomeSource::buffer_playout`].
     playout: Option<(u64, f64)>,
+    /// Seeks applied so far (see [`PlaybackState::seeks_applied`]).
+    seeks_applied: u64,
     /// The notes of the chord sounding as MIDI, for their note-offs.
     held: [u8; MAX_HELD],
     held_len: usize,
@@ -1201,6 +1220,7 @@ impl MetronomeSource {
             sync_tempo,
             drum_midi_on,
             playout: None,
+            seeks_applied: 0,
             held: [0; MAX_HELD],
             held_len: 0,
             pending: [EMPTY_PENDING; MAX_PENDING],
@@ -1241,7 +1261,7 @@ impl MetronomeSource {
             // playout time, and the next block's, when the output gives them.
             let now_sample = self.samples_processed as u64;
             shared_state.playback_playout = self.playout_at(now_sample);
-            shared_state.playback_playout_seek = self.playout_at(now_sample + SEEK_BLOCKS * 1024);
+            shared_state.seeks_applied = self.seeks_applied;
             shared_state.bar = bar;
 
             trace!("Updating shared state. playback_tick={:?}", shared_state.playback_tick);
@@ -1249,7 +1269,7 @@ impl MetronomeSource {
     }
 
     fn update_local_state(&mut self) {
-        let mut seek_to = None;
+        let mut seek_to: Option<SeekTo> = None;
         // Periodic check for updates (~20ms)
         if self.samples_processed.is_multiple_of(1024)
             && let Some(mut shared_state) = try_lock(&self.shared_state)
@@ -1293,10 +1313,30 @@ impl MetronomeSource {
         }
         // Once the score has started over (see above), a play that continues
         // from a position moves there.
-        if let Some(tick) = seek_to {
+        if let Some(seek) = seek_to {
             self.release_held();
+            let tick = self.landing_tick(seek);
             self.tick_source.seek(tick);
+            self.seeks_applied += 1;
         }
+    }
+
+    /// Where a seek lands when it applies at the block starting now: its tick,
+    /// moved on by the time from its anchor to the playout of this block, at the
+    /// cursor's rate there. Without playout times, the tick itself.
+    fn landing_tick(&self, seek: SeekTo) -> f64 {
+        let (Some(at), Some(playout)) = (seek.at, self.playout_at(self.samples_processed as u64))
+        else {
+            return seek.tick;
+        };
+        let timing = &self.local_params.plan.timing;
+        let tps = timing.ticks_per_sec_in_measure(timing.measure_at_global_tick(seek.tick))
+            * self.tempo_scale();
+        let tick = seek.tick + (playout - at) * tps;
+        // Past the loop's end it wraps to the loop's start, as the cursor does.
+        let loop_start = TickSource::loop_start(timing);
+        let loop_end = loop_start + timing.total_loop_ticks() as f64;
+        if tick >= loop_end { tick - timing.total_loop_ticks() as f64 } else { tick }
     }
 }
 
@@ -2393,6 +2433,53 @@ mod sync_tests {
         let per_sample = 2.0 * ticks_per_quarter() / f64::from(RATE);
         let cursor = audio.playback_position().unwrap().0;
         assert!(cursor >= target - 1.0 && cursor <= target + 1024.0 * per_sample + 1.0, "{cursor}");
+    }
+
+    #[test]
+    fn a_seek_at_lands_on_the_tick_at_the_playout_of_the_block_it_applies_at() {
+        let score = four_bars();
+        let mut audio = Audio::new(120).unwrap();
+        audio.skip_output = true;
+        audio.set_playback_options(clicks());
+        audio.update(&PlayerState::Playing, 120, &score, 0.0);
+        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
+        // The output plays sample n at 10 s + n / RATE on the app clock.
+        let base = 10.0;
+        source.buffer_playout(base);
+        source.next().unwrap();
+        // The cursor is at beat 3 at the app time the published sample plays.
+        let target = 3.0 * ticks_per_quarter();
+        audio.seek_at(target, base);
+        audio.update(&PlayerState::Playing, 120, &score, 1.0);
+        assert!(audio.playback_timed().unwrap().seek_pending);
+        // The seek applies at the block starting at sample 1024: the cursor is
+        // then where the clock is at that block's playout.
+        for _ in 0..1024 {
+            source.next().unwrap();
+        }
+        let applied_at = base + 1024.0 / f64::from(RATE);
+        let want = target + (applied_at - base) * 2.0 * ticks_per_quarter();
+        let timed = audio.playback_timed().unwrap();
+        assert!(!timed.seek_pending);
+        assert!((timed.tick - want).abs() < 1e-6, "{} vs {want}", timed.tick);
+    }
+
+    #[test]
+    fn a_seek_at_without_playout_times_lands_on_its_tick() {
+        let score = four_bars();
+        let mut audio = Audio::new(120).unwrap();
+        audio.skip_output = true;
+        audio.set_playback_options(clicks());
+        audio.update(&PlayerState::Playing, 120, &score, 0.0);
+        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
+        source.next().unwrap();
+        let target = 3.0 * ticks_per_quarter();
+        audio.seek_at(target, 10.0);
+        audio.update(&PlayerState::Playing, 120, &score, 1.0);
+        for _ in 0..1024 {
+            source.next().unwrap();
+        }
+        assert_eq!(audio.playback_timed().unwrap().tick, target);
     }
 
     #[test]
