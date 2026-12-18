@@ -1542,6 +1542,25 @@ mod tests {
     }
 
     #[test]
+    fn the_new_chord_symbols_round_trip_through_the_url() {
+        // `#` and `+` are encoded, `/` of a slash chord stays as written.
+        let link = parse("v=2&ts=4/4&chords=G7%239%235|Cmaj7%2311/E|C%2B|Dm9%2FA");
+        assert_eq!(link.chords, Some(chords("G7#9#5|Cmaj7#11/E|C+|Dm9/A")));
+        assert_eq!(
+            link.to_url("/").unwrap(),
+            "/?v=2&ts=4/4&chords=G7%239%235|Cmaj7%2311/E|C%2B|Dm9/A"
+        );
+    }
+
+    #[test]
+    fn the_aliased_and_altered_symbols_read_as_their_canonical_chords() {
+        // `7#9b13` is `7alt`; `7sus` and `Δ7` are the other spellings.
+        let link = parse("v=2&ts=4/4&chords=C7%239b13|G7sus|CΔ7");
+        assert_eq!(link.chords, Some(chords("C7alt|G7sus4|Cmaj7")));
+        assert_eq!(link.to_url("/").unwrap(), "/?v=2&ts=4/4&chords=C7alt|G7sus4|Cmaj7");
+    }
+
+    #[test]
     fn a_percent_encoded_bar_line_is_read_too() {
         assert_eq!(parse("ts=4/4&chords=Am%7CF").chords, Some(chords("Am|F")));
     }
