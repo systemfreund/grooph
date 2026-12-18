@@ -145,11 +145,28 @@ pub(crate) struct MidiOutSettings {
     /// Whether the chord pad (the chords the click sounds) plays. Off
     /// silences the pad only; the MIDI notes are sent either way.
     pub(crate) chord_pad: bool,
+    /// Whether the drum score's hits go out as notes too, on the drum
+    /// channel, at the notes of the MIDI input's drum map.
+    pub(crate) drum_score: bool,
+    /// The channel of the drum notes, 1 to 16 (10 is General MIDI's drums).
+    pub(crate) drum_channel: u8,
+    /// The port the drum notes go to, by name; `None` sends them to the
+    /// chords' port ("Same as chords"), on one connection.
+    pub(crate) drum_port: Option<String>,
 }
 
 impl Default for MidiOutSettings {
     fn default() -> Self {
-        Self { port_id: None, channel: 1, velocity: 100, latency_ms: 0.0, chord_pad: true }
+        Self {
+            port_id: None,
+            channel: 1,
+            velocity: 100,
+            latency_ms: 0.0,
+            chord_pad: true,
+            drum_score: false,
+            drum_channel: 10,
+            drum_port: None,
+        }
     }
 }
 
@@ -157,6 +174,11 @@ impl MidiOutSettings {
     /// The MIDI channel as sent (0 to 15), the velocity clamped to 1 to 127.
     pub(crate) fn wire_channel_and_velocity(&self) -> (u8, u8) {
         (self.channel.clamp(1, 16) - 1, self.velocity.clamp(1, 127))
+    }
+
+    /// The drum channel as sent (0 to 15).
+    pub(crate) fn wire_drum_channel(&self) -> u8 {
+        self.drum_channel.clamp(1, 16) - 1
     }
 
     /// The latency in seconds.
@@ -269,6 +291,29 @@ mod tests {
         assert_eq!(settings.velocity, 100);
         assert_eq!(settings.latency_ms, 0.0);
         assert!(settings.chord_pad);
+        assert!(!settings.drum_score);
+        assert_eq!(settings.drum_channel, 10);
+    }
+
+    #[test]
+    fn settings_saved_before_the_drum_score_load_with_it_off_on_channel_10() {
+        // The fields are new: an older save has neither, and keeps the rest.
+        let saved = "(port_id:Some(\"p\"),channel:3,velocity:90,latency_ms:5.0,chord_pad:false)";
+        let loaded: MidiOutSettings = ron::from_str(saved).unwrap();
+        assert_eq!(loaded.channel, 3);
+        assert!(!loaded.chord_pad);
+        assert!(!loaded.drum_score);
+        assert_eq!(loaded.drum_channel, 10);
+        assert_eq!(loaded.drum_port, None, "Same as chords");
+    }
+
+    #[test]
+    fn the_drum_channel_is_sent_as_0_to_15() {
+        let at = |drum_channel| MidiOutSettings { drum_channel, ..Default::default() };
+        assert_eq!(at(10).wire_drum_channel(), 9);
+        assert_eq!(at(1).wire_drum_channel(), 0);
+        assert_eq!(at(0).wire_drum_channel(), 0);
+        assert_eq!(at(40).wire_drum_channel(), 15);
     }
 
     #[test]

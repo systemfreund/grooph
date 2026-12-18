@@ -7,7 +7,7 @@ mod trainer;
 mod voices;
 mod wav;
 
-pub use midi_out::MIDI_LATENCY_S;
+pub use midi_out::{DrumMidi, DrumNotes, MIDI_LATENCY_S};
 pub use sounds::Sound;
 pub use trainer::{GapClick, GapMode, GapMute, RampEnd, RampUnit, TempoRamp};
 
@@ -465,6 +465,8 @@ struct PlaybackState {
     seek: Option<f64>,
     // The external tempo, see [`Audio::set_sync_tempo`].
     sync_tempo: Arc<SyncTempo>,
+    // Drum hits as MIDI too (see `Audio::set_chord_midi`); only with chord MIDI on.
+    drum_midi_on: bool,
 }
 
 impl Debug for PlaybackState {
@@ -556,6 +558,7 @@ impl Audio {
             midi_on: false,
             seek: None,
             sync_tempo: Arc::clone(&sync_tempo),
+            drum_midi_on: false,
         }));
 
         Some(Self {
@@ -823,13 +826,24 @@ impl Audio {
     /// (0-15) at `velocity`. A note goes out at the time its chord sounds,
     /// sent ahead by the output's latency (see the `midi_out` module). A sink
     /// that is replaced or removed is silenced: its sounding notes end.
+    ///
+    /// With `drums`, the kit's hits go out too, on the drums' channel and
+    /// at their notes (see [`DrumMidi`]); a kit hit is sent when the click
+    /// plays it, and a note's gate is short and fixed. Its own port, if it
+    /// has one, gets the hits and the turn-offs of the drum channel; the
+    /// chords and the hits share one timing either way.
     pub fn set_chord_midi(
         &mut self,
         sink: Option<Box<dyn TimedMidiSink>>,
         channel: u8,
         velocity: u8,
+        drums: Option<DrumMidi>,
     ) {
-        lock(&self.shared_state).midi_on = false;
+        {
+            let mut shared = lock(&self.shared_state);
+            shared.midi_on = false;
+            shared.drum_midi_on = false;
+        }
         // Dropped first: the old sink's notes end before the new one plays.
         self.chord_midi = None;
         let Some(sink) = sink else {
@@ -840,15 +854,31 @@ impl Audio {
         // `pump_chord_midi` from the frame.
         let threaded = !cfg!(any(target_arch = "wasm32", test));
         let velocity = velocity.clamp(1, 127);
+        let drum_on = drums.is_some();
         self.chord_midi = Some(ChordMidi::new(
             Arc::clone(&self.midi_ring),
             sink,
             channel & 0x0F,
             velocity,
+            drums,
             threaded,
         ));
         let mut shared = lock(&self.shared_state);
         shared.midi_on = true;
+        shared.drum_midi_on = drum_on;
+        shared.is_dirty = true;
+    }
+
+    /// Sets the drum MIDI while the chord MIDI plays (None: no drum MIDI).
+    /// Only the drums change: the chord notes keep sounding. With no chord
+    /// MIDI there is nothing to send the drums by, so this does nothing.
+    pub fn set_drum_midi(&mut self, drums: Option<DrumMidi>) {
+        let on = drums.is_some() && self.chord_midi.is_some();
+        if let Some(chord_midi) = &self.chord_midi {
+            chord_midi.set_drums(drums);
+        }
+        let mut shared = lock(&self.shared_state);
+        shared.drum_midi_on = on;
         shared.is_dirty = true;
     }
 
@@ -1099,6 +1129,8 @@ struct MetronomeSource {
     midi_on: bool,
     /// The external tempo, see [`Audio::set_sync_tempo`].
     sync_tempo: Arc<SyncTempo>,
+    /// Whether kit hits go out as MIDI too (see `Audio::set_chord_midi`).
+    drum_midi_on: bool,
     /// The sample the buffer being rendered starts at, and the time it plays
     /// (app clock), when the output says so: see [`MetronomeSource::buffer_playout`].
     playout: Option<(u64, f64)>,
@@ -1133,7 +1165,7 @@ impl MetronomeSource {
         allow(dead_code, reason = "only an output device makes a source")
     )]
     fn with_sample_rate(shared: Arc<Mutex<PlaybackState>>, sample_rate: u32) -> Self {
-        let (local_params, is_playing, starts, midi_ring, midi_on, sync_tempo) = {
+        let (local_params, is_playing, starts, midi_ring, midi_on, sync_tempo, drum_midi_on) = {
             let state = lock(&shared);
             (
                 state.params.clone(),
@@ -1142,6 +1174,7 @@ impl MetronomeSource {
                 Arc::clone(&state.midi_ring),
                 state.midi_on,
                 Arc::clone(&state.sync_tempo),
+                state.drum_midi_on,
             )
         };
 
@@ -1166,6 +1199,7 @@ impl MetronomeSource {
             midi_ring,
             midi_on,
             sync_tempo,
+            drum_midi_on,
             playout: None,
             held: [0; MAX_HELD],
             held_len: 0,
@@ -1234,6 +1268,7 @@ impl MetronomeSource {
 
             self.player_state = shared_state.playing_state.clone();
             self.midi_on = shared_state.midi_on;
+            self.drum_midi_on = shared_state.drum_midi_on;
             // Only reference counts change: the UI keeps the old plan alive
             // and frees it, see `Audio::drop_released_plans`.
             self.local_params = shared_state.params.clone();
@@ -1461,6 +1496,21 @@ impl Iterator for MetronomeSource {
                     }
                     continue;
                 }
+                // A kit hit goes out as MIDI when the click plays it, gap bars
+                // aside; the kit's volume is the internal sound's, not the MIDI's.
+                if let SoundType::Kit(hit) = sound
+                    && self.midi_on
+                    && self.drum_midi_on
+                    && !(muted && sound.muted_by(mute))
+                {
+                    let record = midi_out::drum_record(
+                        hit.level,
+                        hit.instrument,
+                        hit.technique,
+                        self.samples_processed as u64,
+                    );
+                    self.midi_ring.push(record);
+                }
                 let settings = &self.local_params.audio_settings;
                 if (muted && sound.muted_by(mute)) || sound.profile(settings).gain <= 0.0 {
                     continue;
@@ -1652,7 +1702,7 @@ mod tests {
         let mut audio = Audio::new(100).unwrap();
         audio.set_audio_settings(silent_settings());
         audio.skip_output = true;
-        audio.set_chord_midi(Some(Box::new(QuietSink)), 0, 100);
+        audio.set_chord_midi(Some(Box::new(QuietSink)), 0, 100, None);
         audio.set_playback_options(PlaybackOptions {
             chords: Some(ChordProgression::parse("Am|F").unwrap()),
             chord_pad: false,

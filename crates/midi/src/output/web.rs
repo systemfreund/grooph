@@ -3,8 +3,9 @@
 //! milliseconds, the timeline of [`grooph_clock::now_seconds`] on the web.
 //!
 //! The JS handles live in a thread-local (the browser's objects are not
-//! `Send`), and [`Web`] is only the key to them. Access is requested only by
-//! [`Backend::request_access`], which the app calls on a user action.
+//! `Send`), one session per [`Web`] output, and [`Web`] is only the key to
+//! its session. Access is requested only by [`Backend::request_access`],
+//! which the app calls on a user action.
 
 use std::cell::RefCell;
 
@@ -28,11 +29,13 @@ struct Session {
 }
 
 thread_local! {
-    static SESSION: RefCell<Session> = RefCell::new(Session::default());
+    /// The sessions of the outputs opened so far, by slot. A closed output's
+    /// slot is reset, not reused.
+    static SESSIONS: RefCell<Vec<Session>> = const { RefCell::new(Vec::new()) };
 }
 
-fn with_session<T>(f: impl FnOnce(&mut Session) -> T) -> T {
-    SESSION.with(|session| f(&mut session.borrow_mut()))
+fn with_session<T>(slot: usize, f: impl FnOnce(&mut Session) -> T) -> T {
+    SESSIONS.with(|sessions| f(&mut sessions.borrow_mut()[slot]))
 }
 
 /// The outputs of the granted access, as browser objects.
@@ -50,22 +53,38 @@ fn now_ms() -> f64 {
     grooph_clock::now_seconds() * 1000.0
 }
 
-/// The browser's MIDI output, reached through [`SESSION`].
-pub(crate) struct Web;
+/// A browser MIDI output, reached through its session in [`SESSIONS`]. Two
+/// of them are two connections, each with its own session.
+pub(crate) struct Web {
+    slot: usize,
+}
 
 impl Web {
     pub(crate) fn open() -> Result<Self> {
-        Ok(Self)
+        let slot = SESSIONS.with(|sessions| {
+            let mut sessions = sessions.borrow_mut();
+            sessions.push(Session::default());
+            sessions.len() - 1
+        });
+        Ok(Self { slot })
+    }
+}
+
+impl Drop for Web {
+    fn drop(&mut self) {
+        with_session(self.slot, |s| *s = Session::default());
     }
 }
 
 impl Backend for Web {
     fn is_connected(&self) -> bool {
-        with_session(|s| s.output.is_some())
+        with_session(self.slot, |s| s.output.is_some())
     }
 
     fn ports(&mut self) -> Vec<MidiOutPort> {
-        let Some(access) = with_session(|s| s.access.clone()) else { return Vec::new() };
+        let Some(access) = with_session(self.slot, |s| s.access.clone()) else {
+            return Vec::new();
+        };
         outputs(&access)
             .into_iter()
             .map(|output| {
@@ -77,7 +96,7 @@ impl Backend for Web {
     }
 
     fn connect(&mut self, id: &str) -> Result<()> {
-        let access = with_session(|s| s.access.clone())
+        let access = with_session(self.slot, |s| s.access.clone())
             .ok_or_else(|| Error::ConnectionFailed("MIDI access is not granted".into()))?;
         let output = outputs(&access)
             .into_iter()
@@ -85,12 +104,12 @@ impl Backend for Web {
             .ok_or_else(|| Error::ConnectionFailed(format!("no MIDI output port {id}")))?;
         // Opening is asynchronous; the browser queues sends until it is open.
         let _ = output.open();
-        with_session(|s| s.output = Some(output));
+        with_session(self.slot, |s| s.output = Some(output));
         Ok(())
     }
 
     fn send_at(&mut self, at: f64, bytes: &[u8]) {
-        with_session(|s| {
+        with_session(self.slot, |s| {
             if let Some(output) = &s.output {
                 s.notes.observe(bytes);
                 let data: JsValue = Uint8Array::from(bytes).into();
@@ -103,15 +122,15 @@ impl Backend for Web {
     /// it before this call still sounds, after its turn-off. Only the
     /// turn-offs of the notes handed over are sent now.
     fn all_notes_off(&mut self, channel: u8) -> Vec<Message> {
-        with_session(|s| s.notes.all_notes_off(channel))
+        with_session(self.slot, |s| s.notes.all_notes_off(channel))
     }
 
     fn release_all(&mut self) -> Vec<Message> {
-        with_session(|s| s.notes.disconnect())
+        with_session(self.slot, |s| s.notes.disconnect())
     }
 
     fn close(&mut self, last: &[Message]) {
-        let Some(output) = with_session(|s| s.output.take()) else { return };
+        let Some(output) = with_session(self.slot, |s| s.output.take()) else { return };
         let now = now_ms();
         for message in last {
             let data: JsValue = Uint8Array::from(&message[..]).into();
@@ -121,7 +140,8 @@ impl Backend for Web {
     }
 
     fn request_access(&mut self) {
-        let first = with_session(|s| {
+        let slot = self.slot;
+        let first = with_session(slot, |s| {
             let first = !s.requested && s.access.is_none();
             s.requested |= first;
             first
@@ -138,26 +158,28 @@ impl Backend for Web {
         let promise = match promise {
             Ok(promise) => promise,
             Err(error) => {
-                with_session(|s| s.error = Some(error));
+                with_session(slot, |s| s.error = Some(error));
                 return;
             }
         };
         spawn_local(async move {
             match JsFuture::from(promise).await {
                 Ok(value) => match value.dyn_into::<MidiAccess>() {
-                    Ok(access) => with_session(|s| s.access = Some(access)),
-                    Err(_) => with_session(|s| s.error = Some("no MIDI access".into())),
+                    Ok(access) => with_session(slot, |s| s.access = Some(access)),
+                    Err(_) => with_session(slot, |s| s.error = Some("no MIDI access".into())),
                 },
-                Err(_) => with_session(|s| s.error = Some("MIDI access was not granted".into())),
+                Err(_) => {
+                    with_session(slot, |s| s.error = Some("MIDI access was not granted".into()))
+                }
             }
         });
     }
 
     fn is_ready(&self) -> bool {
-        with_session(|s| s.access.is_some())
+        with_session(self.slot, |s| s.access.is_some())
     }
 
     fn access_error(&self) -> Option<String> {
-        with_session(|s| s.error.clone())
+        with_session(self.slot, |s| s.error.clone())
     }
 }
