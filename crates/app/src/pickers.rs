@@ -8,7 +8,6 @@ use crate::library_panel::{PreviewLook, pattern_preview};
 use crate::metronome_view::{FillLook, click_fills, ratio_label};
 use crate::mixer_panel::mixer_width;
 use crate::platform;
-use crate::score_change::ScoreChange;
 use crate::shell::paint_grouped_meter;
 use crate::tool_palette::{TOOL_PALETTE_BUTTON_SIZE, none_button, notation_button};
 use crate::{CountingBase, Grooph};
@@ -689,13 +688,27 @@ impl Grooph {
         picked.is_some()
     }
 
-    /// Big tempo display with steppers, a slider and tap tempo.
+    /// Big tempo display with steppers, a slider and tap tempo. Under the
+    /// MIDI sync the tempo is the device's: shown with its marker, and the
+    /// controls are read-only.
     fn bpm_editor(&mut self, ui: &mut Ui) {
-        let mut bpm = self.tab_playback().bpm;
+        let shown = self.sync_tempo();
+        let stored = self.tab_playback().bpm;
+        let bpm = shown.map_or(stored, |shown| shown.bpm);
         ui.vertical_centered(|ui| {
             ui.label(RichText::new(bpm.to_string()).size(56.0).strong());
+            if let Some(shown) = shown {
+                ui.weak(if shown.lost { "Lost" } else { "Sync" });
+                ui.weak("Tempo from MIDI sync");
+            }
         });
+        let edited = ui.add_enabled_ui(shown.is_none(), |ui| self.bpm_controls(ui, bpm)).inner;
+        self.set_tempo(edited);
+    }
 
+    /// The steppers, slider and tap of [`Self::bpm_editor`]: the tempo they
+    /// leave, from `bpm`.
+    fn bpm_controls(&mut self, ui: &mut Ui, mut bpm: u32) -> u32 {
         let steps: [i32; 4] = [-5, -1, 1, 5];
         let spacing = ui.spacing().item_spacing.x;
         let width = (ui.available_width() - spacing * 3.0) / 4.0;
@@ -724,11 +737,7 @@ impl Grooph {
         {
             bpm = tapped;
         }
-
-        if bpm != self.tab_playback().bpm {
-            self.tab_playback_mut().bpm = bpm;
-            self.score_changed(ScoreChange::Tempo);
-        }
+        bpm
     }
 
     /// Meter of the metronome tab: any the editor offers. Returns whether
@@ -1097,10 +1106,16 @@ impl Grooph {
     fn tempo_ramp_choices(&mut self, ui: &mut Ui) {
         let start = self.tab_playback().bpm;
         let endless = self.endless_runs();
+        let locked = self.tempo_locked();
         let ramp = &mut self.playback_ctl.settings.get_mut(self.editor.document).tempo_ramp;
         // Scrolls on a short screen (a phone held sideways), so Done stays
         // in reach.
         egui::ScrollArea::vertical().max_height(dialog_scroll_height(ui)).show(ui, |ui| {
+            if locked {
+                // The sync sets the tempo, so the ramp is read-only too.
+                ui.weak("Tempo from MIDI sync");
+                ui.disable();
+            }
             ui.weak(format!("The tempo steps from {start} BPM towards a target while playing."));
             ui.add_space(8.0);
             let onoff = [(false, "Off".to_owned()), (true, "On".to_owned())];
