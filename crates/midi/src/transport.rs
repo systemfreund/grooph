@@ -102,7 +102,7 @@ impl TransportClock {
     /// known any more, so it does not run until the next Start or Continue.
     /// No event is queued: a lost port is not a Stop.
     pub fn detach(&mut self) {
-        let config = self.sync.config().clone();
+        let config = *self.sync.config();
         *self = Self::with_config(config);
     }
 
