@@ -305,10 +305,12 @@ impl Grooph {
         self.stop_transport(crate::StopReason::Other);
         self.show_document(Document::Score);
         let ts = self.current_measure().time_signature();
-        let score = match staff {
+        let mut score = match staff {
             StaffKind::Kit => empty_groove(ts, self.editor.settings.new_groove_voicing),
             StaffKind::Line => Score::single(Measure::new(ts)),
         };
+        // It keeps the start tempo, the way it keeps the meter (#385).
+        score.set_start_bpm(self.editor.docs.score.score.start_bpm());
         self.replace_score(score, Origin::New);
         self.ui.dialogs.picker = None;
         self.select_tab(Tab::Score);

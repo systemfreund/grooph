@@ -12,7 +12,7 @@
 use crate::metronome_bars::{MeterBars, SavedMetronome};
 use crate::settings::{
     ChordSettings, DeviceSettings, EditorSettings, FeedbackSettings, GeneratorConfig,
-    PlaybackSettings, ViewSettings,
+    PlaybackSettings, ScorePlayback, ViewSettings,
 };
 use crate::{PERSISTED_STATE_VERSION, PersistedState, SavedDoc};
 use grooph_measure::click::ClickBars;
@@ -229,6 +229,49 @@ fn migrate(version: u8, fields: &mut Vec<(String, Box<RawValue>)>) -> bool {
         // version 6 one per page, each starting as a copy of it.
         carried &= split_playback(fields);
     }
+    if version < 7 {
+        // Version 6 kept the score tab's tempo in its playback group;
+        // version 7 as its score's start tempo.
+        carried &= score_tempo_into_score(fields);
+    }
+    carried
+}
+
+/// Moves the score tab's tempo of version 6 (`score_playback.bpm`) into
+/// its score as `start_bpm`. Whether it was carried over: there was none,
+/// or it read and the score took it.
+fn score_tempo_into_score(fields: &mut Vec<Field>) -> bool {
+    let Some(raw) = take(fields, "score_playback") else {
+        return true;
+    };
+    let Ok(Fields(mut group)) = raw.into_rust::<Fields>() else {
+        // Kept as it was: it drops alone, and the text is backed up.
+        fields.push(("score_playback".into(), raw));
+        return false;
+    };
+    let (bpm, once) = take_last(&mut group, "bpm");
+    let mut carried = once && push_ron(fields, "score_playback", struct_ron(&group));
+    let Some(bpm) = bpm else {
+        return carried;
+    };
+    let Ok(bpm) = bpm.into_rust::<u32>() else {
+        return false;
+    };
+    let bpm = bpm.clamp(grooph_measure::tempo::MIN_BPM, grooph_measure::tempo::MAX_BPM);
+    // Into the score of the score tab's document, as its last field read.
+    let with_tempo = take(fields, "score_doc").and_then(|doc| {
+        let Fields(mut doc) = doc.into_rust::<Fields>().ok()?;
+        let (score, _) = take_last(&mut doc, "score");
+        let Fields(mut score) = score?.into_rust::<Fields>().ok()?;
+        take_last(&mut score, "start_bpm");
+        push_ron(&mut score, "start_bpm", bpm.to_string()).then_some(())?;
+        push_ron(&mut doc, "score", struct_ron(&score)).then_some(())?;
+        Some(struct_ron(&doc))
+    });
+    carried &= match with_tempo {
+        Some(doc) => push_ron(fields, "score_doc", doc),
+        None => false,
+    };
     carried
 }
 
@@ -342,6 +385,7 @@ fn push_ron(fields: &mut Vec<(String, Box<RawValue>)>, name: &str, ron: String) 
 pub(crate) fn repair_field(name: &str, raw: &RawValue) -> Option<(Box<RawValue>, Vec<String>)> {
     match name {
         _ if DOC_FIELDS.contains(&name) => repair::<SavedDoc>(raw),
+        "score_playback" => repair::<ScorePlayback>(raw),
         _ if PLAYBACK_FIELDS.contains(&name) => repair::<PlaybackSettings>(raw),
         "generator" => repair::<GeneratorConfig>(raw),
         "devices" => repair::<DeviceSettings>(raw),
@@ -491,9 +535,12 @@ mod tests {
         for p in playbacks_mut(&mut s) {
             p.bpm = 93;
         }
+        s.score_doc.score.set_start_bpm(93);
         let mut m = Measure::new(TimeSignature::THREE_FOUR);
         m.first_voice_mut().set_beat(0, Beat::note(e())).unwrap();
-        s.library.add("Groove".into(), Score::single(m), 93);
+        let mut groove = Score::single(m);
+        groove.set_start_bpm(93);
+        s.library.add("Groove".into(), groove);
         s
     }
 
@@ -506,9 +553,9 @@ mod tests {
         [&mut s.metronome_playback, &mut s.practice_playback, &mut s.score_playback]
     }
 
-    /// The tempo of each page.
+    /// The tempo of each page: the score tab's is its score's start tempo.
     fn bpms(s: &PersistedState) -> [u32; 3] {
-        playbacks(s).map(|p| p.bpm)
+        [s.metronome_playback.bpm, s.practice_playback.bpm, s.score_doc.score.start_bpm()]
     }
 
     fn saved_ron() -> String {
@@ -573,7 +620,9 @@ mod tests {
             assert!(doc.dirty);
             assert!(s.score_doc.dirty && s.practice_doc.as_ref().unwrap().dirty);
             assert_library_kept(&s);
-            assert_eq!(bpms(&s), [93; 3]);
+            // The score tab's tempo is its score's: a default document's, or
+            // the broken score's fallback (#385).
+            assert_eq!(bpms(&s), [93, 93, grooph_measure::tempo::DEFAULT_BPM]);
             assert_eq!(backup.unwrap().ron, saved);
         }
     }
@@ -585,15 +634,18 @@ mod tests {
         // `saved_state`'s.
         let state = saved_state();
         let fields = &state_v3();
-        let saved_doc = format!("score_doc:{}", ron::to_string(&state.score_doc).unwrap());
+        // Before version 7 the score had no start tempo of its own.
+        let old = |ron: String| ron.replacen("start_bpm:93,", "", 1);
+        let doc_ron = old(ron::to_string(&state.score_doc).unwrap());
+        let saved_doc = format!("score_doc:{doc_ron}");
         assert!(fields.contains(&saved_doc));
         let (doc, practice_doc) = (&state.score_doc, state.practice_doc.as_ref());
         assert!(practice_doc.is_none());
         let start = fields.find("score_doc:").unwrap();
-        let end = start + "score_doc:".len() + ron::to_string(doc).unwrap().len();
+        let end = start + "score_doc:".len() + doc_ron.len();
         let flat = format!(
             "score:{},cursor:{},dirty:true,active_pattern_id:Some({})",
-            ron::to_string(&doc.score).unwrap(),
+            old(ron::to_string(&doc.score).unwrap()),
             ron::to_string(&Cursor::at(0, 1)).unwrap(),
             state.library.patterns[0].id,
         );
@@ -807,7 +859,13 @@ mod tests {
         };
         let mut m = Measure::new(TimeSignature::THREE_FOUR);
         m.first_voice_mut().set_beat(0, Beat::note(e())).unwrap();
-        s.library.add("Groove".into(), Score::single(m), 93);
+        let mut groove = Score::single(m);
+        groove.set_start_bpm(93);
+        s.library.add("Groove".into(), groove);
+        // The score tab's tempo is its score's (#385); the one in its
+        // playback settings is not saved, and restores as the default.
+        s.score_doc.score.set_start_bpm(93);
+        s.score_playback.bpm = grooph_measure::tempo::DEFAULT_BPM;
         s
     }
 
@@ -836,7 +894,8 @@ mod tests {
         });
         for (group, members) in saved_groups {
             let raw = field(&fields, group).unwrap_or_else(|| panic!("{group} is saved"));
-            let (_, broken) = members[0];
+            // The score tab's group has no `bpm` (#385): its next field.
+            let (_, broken) = members[usize::from(group == "score_playback")];
             let Fields(mut inner) = raw.into_rust().unwrap();
             let value = inner.iter_mut().find(|(name, _)| name == broken).unwrap();
             value.1 = RawValue::from_boxed_ron("Unknown".into()).unwrap();
@@ -954,7 +1013,8 @@ mod tests {
         let s = every_setting_changed();
         let d = PersistedState::default();
         let groups = [
-            (ron::to_string(&s.score_playback), ron::to_string(&d.score_playback)),
+            // The score tab's has no tempo (#385): Practice's has every field.
+            (ron::to_string(&s.practice_playback), ron::to_string(&d.practice_playback)),
             (ron::to_string(&s.generator), ron::to_string(&d.generator)),
             (ron::to_string(&s.devices), ron::to_string(&d.devices)),
             (ron::to_string(&s.feedback), ron::to_string(&d.feedback)),
@@ -1102,8 +1162,15 @@ mod tests {
     fn version_5_state() -> String {
         let state = every_setting_changed();
         let saved = ron::to_string(&state).unwrap();
-        let group = ron::to_string(&state.score_playback).unwrap();
-        let per_page = PLAYBACK_FIELDS.map(|name| format!("{name}:{group}")).join(",");
+        // Every page's group as saved now: the score tab's without its tempo.
+        let group = ron::to_string(&state.practice_playback).unwrap();
+        let score_group = group.replacen("(bpm:93,", "(", 1);
+        let per_page = PLAYBACK_FIELDS
+            .map(|name| match name {
+                "score_playback" => format!("{name}:{score_group}"),
+                _ => format!("{name}:{group}"),
+            })
+            .join(",");
         assert!(saved.contains(&per_page), "{saved}");
         saved.replacen(&per_page, &format!("playback:{group}"), 1).replacen(
             &format!("version:{PERSISTED_STATE_VERSION}"),
@@ -1139,7 +1206,8 @@ mod tests {
         assert_ne!(broken, saved);
         let (s, backup) = restore(Some(&broken));
         assert!(backup.is_some());
-        assert!(playbacks(&s).iter().all(|p| !p.count_in && p.bpm == 93));
+        assert!(playbacks(&s).iter().all(|p| !p.count_in));
+        assert_eq!(bpms(&s), [93; 3]);
     }
 
     #[test]
@@ -1212,7 +1280,10 @@ mod tests {
         let saved =
             format!("(version:1,measure:{},cursor_idx:2,bpm:87)", ron::to_string(&m).unwrap());
         let (s, backup) = restore(Some(&saved));
-        assert_eq!(ron::to_string(&s.score_doc.score), ron::to_string(&Score::single(m)));
+        // The old tempo is the score's start tempo (#385).
+        let mut score = Score::single(m);
+        score.set_start_bpm(87);
+        assert_eq!(ron::to_string(&s.score_doc.score), ron::to_string(&score));
         assert_eq!(s.score_doc.cursor, Cursor::at(0, 2));
         assert_eq!(bpms(&s), [87; 3]);
         assert_eq!(s.version, PERSISTED_STATE_VERSION);
@@ -1294,6 +1365,12 @@ mod tests {
         panic!("{name} is not closed: {saved}")
     }
 
+    /// Whether the saved group `group` has a field `bpm` of its own (not
+    /// its tempo ramp's `target_bpm` or `step_bpm`).
+    fn has_bpm(group: &str) -> bool {
+        group.contains("(bpm:") || group.contains(",bpm:")
+    }
+
     /// [`every_setting_changed`] as version 6 saved it, the three pages at
     /// these tempos (Metronome, Practice, Score).
     fn version_6_state([metronome, practice, score]: [u32; 3]) -> String {
@@ -1323,7 +1400,7 @@ mod tests {
         assert_eq!(s.metronome_playback.bpm, 103);
         assert_eq!(s.practice_playback.bpm, 102);
         let resaved = ron::to_string(&s).unwrap();
-        assert!(!group(&resaved, "score_playback").contains("bpm"), "{resaved}");
+        assert!(!has_bpm(group(&resaved, "score_playback")), "{resaved}");
     }
 
     #[test]
@@ -1348,7 +1425,7 @@ mod tests {
         state.score_playback.bpm = 71;
         let saved = ron::to_string(&state).unwrap();
         let score_group = group(&saved, "score_playback");
-        assert!(!score_group.contains("bpm"), "{score_group}");
+        assert!(!has_bpm(score_group), "{score_group}");
         for field in ["count_in:true", "percent:61", "on_bars:3", "target_bpm:140", "click:true"] {
             assert!(score_group.contains(field), "{field}: {score_group}");
         }
@@ -1383,15 +1460,43 @@ mod tests {
             state.practice_playback.bpm = practice;
             state.score_playback.bpm = score;
             let saved = ron::to_string(&state).unwrap();
-            assert!(!group(&saved, "score_playback").contains("bpm"), "{saved}");
+            assert!(!has_bpm(group(&saved, "score_playback")), "{saved}");
             let (restored, _) = restore(Some(&saved));
             let resaved = ron::to_string(&restored).unwrap();
-            assert!(!group(&resaved, "score_playback").contains("bpm"), "{resaved}");
+            assert!(!has_bpm(group(&resaved, "score_playback")), "{resaved}");
             let start = restored.score_doc.score.start_bpm();
             assert!(
                 group(&resaved, "score_doc").contains(&format!("start_bpm:{start}")),
                 "{resaved}"
             );
+        }
+    }
+
+    /// Departure from the plan: `PersistedState::score_playback` stays a
+    /// `PlaybackSettings`, whose `bpm` is not saved (`settings::score_playback`).
+    /// The laws score-tempo-stored-once and migration-idempotent over the
+    /// states it changes: any value of that unsaved `bpm`.
+    #[test]
+    fn law_score_tempo_stored_once_and_migration_idempotent_whatever_the_unsaved_bpm() {
+        let mut rng = grooph_measure::generator::Rng::new(0x7385);
+        for _ in 0..30 {
+            let [unsaved, start, _] = random_tempos(&mut rng);
+            let mut state = every_setting_changed();
+            state.score_doc.score.set_start_bpm(start);
+            state.score_playback.bpm = unsaved;
+            let saved = ron::to_string(&state).unwrap();
+            assert!(!has_bpm(group(&saved, "score_playback")), "{saved}");
+            let (restored, backup) = restore(Some(&saved));
+            assert!(backup.is_none());
+            assert_eq!(restored.score_doc.score.start_bpm(), start, "{unsaved}");
+            assert_eq!(restored.score_playback.bpm, grooph_measure::tempo::DEFAULT_BPM);
+            // Every other field of the score tab's settings is kept.
+            let want =
+                PlaybackSettings { bpm: restored.score_playback.bpm, ..state.score_playback };
+            assert_eq!(restored.score_playback, want, "{unsaved}");
+            let resaved = ron::to_string(&restored).unwrap();
+            let (again, _) = restore(Some(&resaved));
+            assert_eq!(ron::to_string(&again).unwrap(), resaved, "{unsaved}");
         }
     }
 

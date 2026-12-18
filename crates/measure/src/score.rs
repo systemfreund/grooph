@@ -1,4 +1,5 @@
 use crate::grid::DEFAULT_GRID;
+use crate::tempo::{DEFAULT_BPM, MAX_BPM, MIN_BPM};
 use crate::{BeatIdx, Instrument, Measure, VoiceBar, VoiceIdx, Voicing};
 use serde::{Deserialize, Serialize};
 
@@ -8,7 +9,8 @@ pub type MeasureIdx = usize;
 ///
 /// Invariant: `measures` is never empty. The field is private so that only
 /// the constructors and mutators here, which uphold it, change the list;
-/// deserializing checks it (see [`EmptyScore`]).
+/// deserializing checks it (see [`InvalidScore`]). Its tempo changes keep
+/// the tempo rule (see [`Score::keep_tempo_rule`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawScore")]
 pub struct Score {
@@ -22,6 +24,8 @@ pub struct Score {
     /// Whose rests the kit's staff leaves out in bars of two voices.
     #[serde(default, skip_serializing_if = "HiddenRests::is_none")]
     pub hidden_rests: HiddenRests,
+    /// The tempo of the bars before the first tempo change (#385).
+    start_bpm: u32,
     measures: Vec<Measure>,
 }
 
@@ -83,34 +87,57 @@ struct RawScore {
     voicing: Voicing,
     #[serde(default)]
     hidden_rests: HiddenRests,
+    /// Missing in a score saved before #385: the default tempo.
+    #[serde(default = "default_bpm")]
+    start_bpm: u32,
     measures: Vec<Measure>,
 }
 
-/// A saved score without measures.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EmptyScore;
+fn default_bpm() -> u32 {
+    DEFAULT_BPM
+}
 
-impl std::fmt::Display for EmptyScore {
+/// A saved score that does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidScore {
+    /// It has no measures.
+    Empty,
+    /// Its start tempo is outside the tempo range.
+    TempoOutOfRange { bpm: u32 },
+}
+
+impl std::fmt::Display for InvalidScore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a score needs at least one measure")
+        match self {
+            Self::Empty => f.write_str("a score needs at least one measure"),
+            Self::TempoOutOfRange { bpm } => {
+                write!(f, "start tempo {bpm} is outside {MIN_BPM}-{MAX_BPM}")
+            }
+        }
     }
 }
 
-impl std::error::Error for EmptyScore {}
+impl std::error::Error for InvalidScore {}
 
 impl TryFrom<RawScore> for Score {
-    type Error = EmptyScore;
+    type Error = InvalidScore;
 
     fn try_from(raw: RawScore) -> Result<Self, Self::Error> {
         if raw.measures.is_empty() {
-            return Err(EmptyScore);
+            return Err(InvalidScore::Empty);
         }
-        Ok(Self {
+        if !(MIN_BPM..=MAX_BPM).contains(&raw.start_bpm) {
+            return Err(InvalidScore::TempoOutOfRange { bpm: raw.start_bpm });
+        }
+        let mut score = Self {
             staff: raw.staff,
             voicing: raw.voicing,
             hidden_rests: raw.hidden_rests,
+            start_bpm: raw.start_bpm,
             measures: raw.measures,
-        })
+        };
+        score.keep_tempo_rule();
+        Ok(score)
     }
 }
 
@@ -118,12 +145,15 @@ impl Score {
     /// `measures` on one line. Panics if there are none.
     pub fn new(measures: Vec<Measure>) -> Self {
         assert!(!measures.is_empty(), "a score needs at least one measure");
-        Self {
+        let mut score = Self {
             staff: StaffKind::Line,
             voicing: Voicing::default(),
             hidden_rests: HiddenRests::None,
+            start_bpm: DEFAULT_BPM,
             measures,
-        }
+        };
+        score.keep_tempo_rule();
+        score
     }
 
     /// The score on `staff` instead.
@@ -199,44 +229,71 @@ impl Score {
 
     /// The tempo of the bars before the first tempo change (#385).
     pub fn start_bpm(&self) -> u32 {
-        unimplemented!("#385: the score's start tempo")
+        self.start_bpm
     }
 
-    /// Set the start tempo; whether it changed. Never touches a change.
-    pub fn set_start_bpm(&mut self, _bpm: u32) -> bool {
-        unimplemented!("#385: the score's start tempo")
+    /// Set the start tempo, kept within the tempo range; whether it
+    /// changed. Never touches a change.
+    pub fn set_start_bpm(&mut self, bpm: u32) -> bool {
+        let bpm = bpm.clamp(MIN_BPM, MAX_BPM);
+        let changed = bpm != self.start_bpm;
+        self.start_bpm = bpm;
+        changed
     }
 
     /// The tempo change on bar `idx`, if it has one.
-    pub fn tempo_change(&self, _idx: MeasureIdx) -> Option<u32> {
-        unimplemented!("#385: tempo changes per bar")
+    pub fn tempo_change(&self, idx: MeasureIdx) -> Option<u32> {
+        self.measures.get(idx).and_then(Measure::tempo_change)
     }
 
-    /// Set or clear the tempo change of bar `idx`, then keep the tempo
-    /// rule; whether the score changed. Bar 0 never gets one.
-    pub fn set_tempo_change(&mut self, _idx: MeasureIdx, _bpm: Option<u32>) -> bool {
-        unimplemented!("#385: tempo changes per bar")
+    /// Set or clear the tempo change of bar `idx` (a tempo kept within the
+    /// tempo range), then keep the tempo rule; whether the score changed.
+    /// Bar 0 never gets one, and a change equal to the change before is
+    /// none: the bar plays that one anyway.
+    pub fn set_tempo_change(&mut self, idx: MeasureIdx, bpm: Option<u32>) -> bool {
+        if idx == 0 || idx >= self.measures.len() {
+            return false;
+        }
+        let before: Vec<Option<u32>> = self.measures.iter().map(Measure::tempo_change).collect();
+        self.measures[idx].set_tempo_change(bpm.map(|b| b.clamp(MIN_BPM, MAX_BPM)));
+        self.keep_tempo_rule();
+        self.measures.iter().map(Measure::tempo_change).ne(before)
     }
 
     /// The written tempo in force at bar `idx`: the start tempo before the
     /// first change.
-    pub fn tempo_at(&self, _idx: MeasureIdx) -> u32 {
-        unimplemented!("#385: tempo changes per bar")
+    pub fn tempo_at(&self, idx: MeasureIdx) -> u32 {
+        self.measures
+            .iter()
+            .take(idx + 1)
+            .rev()
+            .find_map(Measure::tempo_change)
+            .unwrap_or(self.start_bpm)
     }
 
     /// The first bar with a tempo change.
     pub fn first_tempo_change(&self) -> Option<MeasureIdx> {
-        unimplemented!("#385: tempo changes per bar")
+        self.measures.iter().position(|m| m.tempo_change().is_some())
     }
 
     /// Whether any bar has a tempo change.
     pub fn has_tempo_changes(&self) -> bool {
-        unimplemented!("#385: tempo changes per bar")
+        self.first_tempo_change().is_some()
     }
 
     /// The tempo rule: no change on bar 0, none equal to the change before.
+    /// The first change is compared with no other, not even the start
+    /// tempo. Idempotent.
     pub fn keep_tempo_rule(&mut self) {
-        unimplemented!("#385: tempo changes per bar")
+        let mut last = None;
+        for (idx, m) in self.measures.iter_mut().enumerate() {
+            match m.tempo_change() {
+                Some(_) if idx == 0 => m.set_tempo_change(None),
+                Some(bpm) if last == Some(bpm) => m.set_tempo_change(None),
+                Some(bpm) => last = Some(bpm),
+                None => {}
+            }
+        }
     }
 
     /// The measures, taken out of the score: at least one.
@@ -247,23 +304,29 @@ impl Score {
     /// Add `measure` at the end.
     pub fn push(&mut self, measure: Measure) {
         self.measures.push(measure);
+        self.keep_tempo_rule();
     }
 
     /// Add `measure` at `idx`, shifting the ones after it. Panics if `idx`
     /// is past the end, like [`Vec::insert`].
     pub fn insert(&mut self, idx: MeasureIdx, measure: Measure) {
         self.measures.insert(idx, measure);
+        self.keep_tempo_rule();
     }
 
     /// Take out measure `idx`; `None`, and no change, if it is the only one
     /// or there is no such measure.
     pub fn remove(&mut self, idx: MeasureIdx) -> Option<Measure> {
-        (self.measures.len() > 1 && idx < self.measures.len()).then(|| self.measures.remove(idx))
+        let removed = (self.measures.len() > 1 && idx < self.measures.len())
+            .then(|| self.measures.remove(idx));
+        self.keep_tempo_rule();
+        removed
     }
 
     /// Keep the first `len` measures, and always the first one.
     pub fn truncate(&mut self, len: usize) {
         self.measures.truncate(len.max(1));
+        self.keep_tempo_rule();
     }
 
     pub fn single(measure: Measure) -> Self {
@@ -611,6 +674,7 @@ mod tests {
             staff: StaffKind::Line,
             voicing: Voicing::default(),
             hidden_rests: HiddenRests::None,
+            start_bpm: DEFAULT_BPM,
             measures: Vec::new(),
         };
         assert_eq!(empty.clamp_cursor(Cursor::in_voice(3, 1, 2)), Cursor::start());
@@ -812,6 +876,7 @@ mod tests {
             staff: StaffKind::Line,
             voicing: Voicing::default(),
             hidden_rests: HiddenRests::None,
+            start_bpm: 20 + rng.below(281) as u32,
             measures,
         }
     }

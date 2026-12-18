@@ -414,6 +414,9 @@ pub(crate) struct Dialogs {
     pub(crate) delete_drum_map: Option<String>,
     /// Taps of the tap-tempo buttons (tempo picker).
     pub(crate) tap_tempo: TapTempo,
+    /// What the open tempo picker last wrote to the score tab's score, so
+    /// that one opening of it is one undo step (#385).
+    pub(crate) tempo_edit: Option<crate::pickers::TempoEdit>,
     /// A short notice shown for a few seconds (see `Grooph::notify`).
     pub(crate) notice: Option<crate::notice::Notice>,
     /// The voicing picker's rule while it is open (see `Picker::Voicing`).
@@ -436,6 +439,7 @@ impl Dialogs {
         self.picker = self.picker_return.pop();
         self.delete_drum_map = None;
         self.tap_tempo.reset();
+        self.tempo_edit = None;
     }
 }
 

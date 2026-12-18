@@ -11,14 +11,40 @@ pub(crate) fn next_default_name<'a>(prefix: &str, names: impl Iterator<Item = &'
     format!("{prefix} {}", highest + 1)
 }
 
-/// A user-saved metronome pattern: a complete score plus its tempo, addressable
-/// by a stable id and a human-readable name.
+/// A user-saved pattern: a complete score, its tempo with it (#385),
+/// addressable by a stable id and a human-readable name.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(from = "RawSavedPattern")]
 pub(crate) struct SavedPattern {
     pub id: u64,
     pub name: String,
     pub score: Score,
-    pub bpm: u32,
+}
+
+/// A [`SavedPattern`] as saved: one saved before #385 has its tempo beside
+/// its score, which becomes the score's start tempo.
+#[derive(Deserialize)]
+struct RawSavedPattern {
+    id: u64,
+    name: String,
+    score: Score,
+    #[serde(default, deserialize_with = "present")]
+    bpm: Option<u32>,
+}
+
+/// A field that is there: RON writes it without `Some(..)`.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+    u32::deserialize(deserializer).map(Some)
+}
+
+impl From<RawSavedPattern> for SavedPattern {
+    fn from(raw: RawSavedPattern) -> Self {
+        let RawSavedPattern { id, name, mut score, bpm } = raw;
+        if let Some(bpm) = bpm {
+            score.set_start_bpm(bpm);
+        }
+        Self { id, name, score }
+    }
 }
 
 /// Persistent collection of [`SavedPattern`]s. `next_id` is a monotonically
@@ -31,19 +57,19 @@ pub(crate) struct PatternLibrary {
 
 impl PatternLibrary {
     /// Append a new pattern, returning its freshly allocated id.
-    pub fn add(&mut self, name: String, score: Score, bpm: u32) -> u64 {
+    pub fn add(&mut self, name: String, score: Score) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.patterns.push(SavedPattern { id, name, score, bpm });
+        self.patterns.push(SavedPattern { id, name, score });
         id
     }
 
-    /// Overwrite the score + tempo of an existing pattern, keeping its id and
-    /// name. Returns `true` if a matching pattern was found and updated.
-    pub fn update(&mut self, id: u64, score: Score, bpm: u32) -> bool {
+    /// Overwrite the score (with its tempo) of an existing pattern, keeping
+    /// its id and name. Returns `true` if a matching pattern was found and
+    /// updated.
+    pub fn update(&mut self, id: u64, score: Score) -> bool {
         if let Some(p) = self.patterns.iter_mut().find(|p| p.id == id) {
             p.score = score;
-            p.bpm = bpm;
             true
         } else {
             false
@@ -79,8 +105,8 @@ mod tests {
     #[test]
     fn add_allocates_increasing_ids() {
         let mut lib = PatternLibrary::default();
-        let a = lib.add("a".into(), sample_score(), 120);
-        let b = lib.add("b".into(), sample_score(), 90);
+        let a = lib.add("a".into(), sample_score());
+        let b = lib.add("b".into(), sample_score());
         assert_eq!(a, 0);
         assert_eq!(b, 1);
         assert_eq!(lib.patterns.len(), 2);
@@ -89,8 +115,8 @@ mod tests {
     #[test]
     fn remove_drops_only_target() {
         let mut lib = PatternLibrary::default();
-        let a = lib.add("a".into(), sample_score(), 120);
-        let b = lib.add("b".into(), sample_score(), 90);
+        let a = lib.add("a".into(), sample_score());
+        let b = lib.add("b".into(), sample_score());
         lib.remove(a);
         assert!(lib.get(a).is_none());
         assert!(lib.get(b).is_some());
@@ -118,7 +144,8 @@ mod tests {
         assert!(!pattern.score.has_tempo_changes());
         // Saved again, the tempo is in the score alone.
         let resaved = ron::to_string(&lib).unwrap();
-        assert!(!resaved.contains("bpm:87"), "{resaved}");
+        // Not beside the score (`start_bpm:87` holds `bpm:87` too).
+        assert!(!resaved.contains(",bpm:") && !resaved.contains("(bpm:"), "{resaved}");
         assert!(resaved.contains("start_bpm:87"), "{resaved}");
     }
 }

@@ -806,11 +806,7 @@ impl Grooph {
             ),
             (Picker::Complexity, "Level", CardValue::Text(level)),
             (Picker::Bars, "Bars", CardValue::Text(bars_label(&self.editor.generator))),
-            // While a tempo ramp runs: the tempo being played.
-            match self.playback_ctl.playback.ramp_bpm {
-                Some(bpm) => (Picker::Bpm, "BPM now", CardValue::Text(bpm.to_string())),
-                None => (Picker::Bpm, "BPM", CardValue::Text(self.tab_playback().bpm.to_string())),
-            },
+            self.bpm_cell(),
         ];
 
         self.card(ui, &cells);
@@ -819,13 +815,8 @@ impl Grooph {
     /// The score tab's score by name (a tap opens the library) and the
     /// tempo, in the same card as Practice.
     fn score_card(&mut self, ui: &mut Ui) {
-        let cells = [
-            (Picker::Library, "Score", CardValue::Text(self.score_title())),
-            match self.playback_ctl.playback.ramp_bpm {
-                Some(bpm) => (Picker::Bpm, "BPM now", CardValue::Text(bpm.to_string())),
-                None => (Picker::Bpm, "BPM", CardValue::Text(self.tab_playback().bpm.to_string())),
-            },
-        ];
+        let cells =
+            [(Picker::Library, "Score", CardValue::Text(self.score_title())), self.bpm_cell()];
         self.card(ui, &cells);
     }
 
@@ -839,11 +830,19 @@ impl Grooph {
     fn metronome_cells(&self) -> [(Picker, &'static str, CardValue); 2] {
         [
             (Picker::MetronomeMeter, "Meter", CardValue::Meter(self.metronome_meter())),
-            match self.playback_ctl.playback.ramp_bpm {
-                Some(bpm) => (Picker::Bpm, "BPM now", CardValue::Text(bpm.to_string())),
-                None => (Picker::Bpm, "BPM", CardValue::Text(self.tab_playback().bpm.to_string())),
-            },
+            self.bpm_cell(),
         ]
+    }
+
+    /// The page's tempo (the score's start tempo in the score tab); while
+    /// playing, the tempo of the bar being played, ramp included, wherever
+    /// it differs from it ("BPM now"). A tap edits the page's tempo.
+    fn bpm_cell(&self) -> (Picker, &'static str, CardValue) {
+        let page = self.page_bpm(self.document());
+        match self.played_bar_bpm().filter(|&bpm| bpm != page) {
+            Some(bpm) => (Picker::Bpm, "BPM now", CardValue::Text(bpm.to_string())),
+            None => (Picker::Bpm, "BPM", CardValue::Text(page.to_string())),
+        }
     }
 
     /// Card of labelled values on top; a tap opens the value's picker.
@@ -1239,8 +1238,9 @@ impl Grooph {
     /// The tempo ramp: where it goes, and a switch; opens its picker.
     fn tempo_ramp_row(&mut self, ui: &mut Ui) {
         let endless = self.endless_runs();
+        let bpm = self.page_bpm(self.document());
         let settings = self.tab_playback_mut();
-        let value = tempo_ramp_label(&settings.tempo_ramp, settings.bpm, endless);
+        let value = tempo_ramp_label(&settings.tempo_ramp, bpm, endless);
         if split_row(ui, "Tempo ramp", &value, &mut settings.tempo_ramp.enabled).clicked() {
             self.ui.dialogs.picker = Some(Picker::TempoRamp);
         }
@@ -1928,7 +1928,8 @@ mod tests {
         let mut app = crate::Grooph::new(&cc);
         for (tab, target) in [(Tab::Metronome, 150), (Tab::Practice, 90), (Tab::Score, 160)] {
             app.select_tab(tab);
-            app.tab_playback_mut().bpm = 120;
+            let doc = app.document();
+            app.set_page_bpm(doc, 120);
             let ramp = &mut app.tab_playback_mut().tempo_ramp;
             (ramp.target_bpm, ramp.step_bpm, ramp.every) = (target, 5, 4);
             let texts = shared_rows_frame(&mut app, &ctx, vec![]);

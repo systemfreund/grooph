@@ -178,6 +178,69 @@ pub struct PlacedMeasure {
     pub ticks: TickMap,
     pub show_clef: bool,
     pub show_time_signature: bool,
+    /// The "♩ = 96" mark of its tempo change, in the band above the row
+    /// (#385); `None` for a bar without a change.
+    pub tempo_mark: Option<PlacedTempoMark>,
+}
+
+/// A tempo change's mark above its bar: Bravura's metronome-mark quarter
+/// note, then "= 96" in bold text, left-aligned over the start of the bar
+/// (its time signature, if it shows one), in a band above everything else
+/// of the row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedTempoMark {
+    pub measure_idx: MeasureIdx,
+    pub bpm: u32,
+    /// What the mark covers, to tap it.
+    pub rect: Rect,
+    /// The quarter note.
+    pub note: PlacedGlyph,
+    /// The left end of "= 96", centered on its line.
+    pub text_pos: Pos2,
+    /// The text's size.
+    pub text_size: f32,
+}
+
+impl PlacedTempoMark {
+    /// The text after the note.
+    pub fn text(&self) -> String {
+        format!("= {}", self.bpm)
+    }
+
+    fn translate(&mut self, d: Vec2) {
+        self.rect = self.rect.translate(d);
+        self.note.origin += d;
+        self.text_pos += d;
+    }
+}
+
+/// The height of the band above a row with a tempo mark, in em.
+pub const TEMPO_MARK_EM: f32 = 0.7;
+/// The size of the mark's note, in em of the staff.
+const TEMPO_NOTE_EM: f32 = 0.55;
+/// The size of the mark's text, in em of the staff.
+const TEMPO_TEXT_EM: f32 = TEXT_SIZE_EM * 1.1;
+
+/// The mark of a change to `bpm` over the bar whose staff row is `rect`,
+/// in the band of [`TEMPO_MARK_EM`] above it.
+fn place_tempo_mark(measure_idx: MeasureIdx, bpm: u32, rect: Rect, em: f32) -> PlacedTempoMark {
+    use crate::glyphs::METRONOME_NOTE_QUARTER_UP as NOTE;
+    let size = TEMPO_NOTE_EM * em;
+    let ss = size * 0.25;
+    let left = rect.left() + 0.1 * em;
+    // The note's foot a little above the band's bottom.
+    let origin = pos2(left, rect.top() - 0.1 * em + NOTE.sw[1] * ss);
+    let note = PlacedGlyph { glyph: NOTE, origin, size };
+    let text_size = TEMPO_TEXT_EM * em;
+    let text_pos = pos2(left + NOTE.advance * ss + 0.15 * em, origin.y - 0.15 * em);
+    let digits = bpm.to_string().len() as f32;
+    // About as wide as "= 96" sets in bold.
+    let text_width = (2.0 + digits) * 0.6 * text_size;
+    let mark = Rect::from_min_max(
+        pos2(left, rect.top() - TEMPO_MARK_EM * em),
+        pos2(text_pos.x + text_width, rect.top()),
+    );
+    PlacedTempoMark { measure_idx, bpm, rect: mark, note, text_pos, text_size }
 }
 
 /// One system (row/line of music). Currently always holds exactly one measure.
@@ -236,8 +299,12 @@ impl StaffLayout {
                     ticks,
                     show_clef: _,
                     show_time_signature: _,
+                    tempo_mark,
                 } = placed;
                 *rect = rect.translate(d);
+                if let Some(mark) = tempo_mark {
+                    mark.translate(d);
+                }
                 ticks.translate(d.x);
                 voices.iter_mut().for_each(|v| v.translate(d));
                 text_rows.iter_mut().for_each(|r| r.translate(d.y));
@@ -645,7 +712,11 @@ pub fn build_staff_layout(score: &Score, opts: &StaffOpts) -> StaffLayout {
 
     for (i, ((&width, voices), mut texts)) in widths.iter().zip(laid_out).zip(text_rows).enumerate()
     {
-        let rect = Rect::from_min_size(pos2(left, y_acc), vec2(width, row_height));
+        // A bar with a tempo change gets a band above its row for the mark.
+        let tempo = score.measures()[i].tempo_change();
+        let band = if tempo.is_some() { TEMPO_MARK_EM * em } else { 0.0 };
+        let rect = Rect::from_min_size(pos2(left, y_acc + band), vec2(width, row_height));
+        let row_rect = Rect::from_min_max(pos2(left, y_acc), rect.max);
         // From the line at y = 0 to the row's.
         let down = vec2(0.0, rect.center().y + y_offset);
         texts.iter_mut().for_each(|r| r.translate(down.y));
@@ -669,9 +740,10 @@ pub fn build_staff_layout(score: &Score, opts: &StaffOpts) -> StaffLayout {
             None => Vec::new(),
         };
         max_row_width = max_row_width.max(width);
+        let tempo_mark = tempo.map(|bpm| place_tempo_mark(i, bpm, rect, em));
         systems.push(SystemLayout {
             y_baseline: rect.center().y + y_offset,
-            rect,
+            rect: row_rect,
             measures: vec![PlacedMeasure {
                 measure_idx: i,
                 rect,
@@ -683,9 +755,10 @@ pub fn build_staff_layout(score: &Score, opts: &StaffOpts) -> StaffLayout {
                 staff: score.staff,
                 show_clef: show_clef[i],
                 show_time_signature: show_ts[i],
+                tempo_mark,
             }],
         });
-        y_acc += row_height + spacing;
+        y_acc += band + row_height + spacing;
     }
 
     let total_height = (y_acc - spacing - opts.rect.top()).max(row_height);

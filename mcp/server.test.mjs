@@ -303,6 +303,19 @@ test("groups are checked against ts", async () => {
   assert.ok(!(await call({ ts: "7/16", groups: "2+2+3" })).isError);
 });
 
+test("the link check reads tempo changes (♩=96, q=96) in a rhythm (#385)", () => {
+  for (const query of [
+    "v=2&r=%E2%99%A9%3D96+q+q+q+q&p=score",
+    "v=2&r=4/4+%E2%99%A9%3D96+q+q+q+q+%7C+%E2%99%A9%3D120+h+h&p=score",
+    "v=2&bpm=90&r=4/4+q%3D96+h+h+%7C+q%3D120+h+h",
+  ]) {
+    assert.equal(checkLink(query).problem, null, query);
+  }
+  const { description } = checkLink("v=2&r=4/4+%E2%99%A9%3D96+h+h+%7C+%E2%99%A9%3D120+h+h&p=score");
+  assert.match(description, /tempo changes at bar 2: ♩=120/);
+  assert.match(checkLink("v=2&r=4/4+%E2%99%A9%3D301+h+h").problem, /bar 1|measure 1/);
+});
+
 test("the link check survives its memory growing", () => {
   // A query (3 MB) far beyond the memory the module starts with.
   const long = "v=2&ts=4/4&click=" + "q+".repeat(1500000);

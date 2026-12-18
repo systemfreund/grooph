@@ -26,7 +26,12 @@ pub const DEFAULT_BPM: u32 = 120;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoreTiming {
+    /// The tempo played before the first tempo change.
     bpm: u32,
+    /// The score's first bar with a tempo change (#385).
+    first_change: Option<usize>,
+    /// The tempo each measure plays.
+    measure_bpm: Vec<u32>,
     /// Cumulative global tick at which each measure starts. Length =
     /// `score.len() + 1`, with the last element equal to `total_loop_ticks`.
     measure_starts: Vec<u64>,
@@ -57,6 +62,8 @@ impl Default for ScoreTiming {
     fn default() -> Self {
         Self {
             bpm: 0,
+            first_change: None,
+            measure_bpm: Vec::new(),
             measure_starts: vec![0],
             measure_ticks: Vec::new(),
             ticks_per_beat: Vec::new(),
@@ -71,8 +78,13 @@ impl Default for ScoreTiming {
 }
 
 impl ScoreTiming {
+    /// The timing of `score`, its bars before the first tempo change at
+    /// `bpm` (the start tempo, a ramp's tempo or a page's setting), the
+    /// others at their written tempo.
     pub fn from_score(score: &Score, bpm: u32) -> Self {
         let n = score.len();
+        let first_change = score.first_tempo_change();
+        let mut measure_bpm: Vec<u32> = Vec::with_capacity(n);
         let mut measure_starts: Vec<u64> = Vec::with_capacity(n + 1);
         let mut measure_seconds_starts: Vec<f64> = Vec::with_capacity(n + 1);
         let mut measure_ticks: Vec<u32> = Vec::with_capacity(n);
@@ -85,7 +97,12 @@ impl ScoreTiming {
         measure_starts.push(0);
         measure_seconds_starts.push(0.0);
 
-        for m in score.measures() {
+        for (idx, m) in score.measures().iter().enumerate() {
+            let bpm = match first_change {
+                Some(first) if idx >= first => score.tempo_at(idx),
+                _ => bpm,
+            };
+            measure_bpm.push(bpm);
             let ts = m.time_signature();
             let tpb = DEFAULT_GRID.ticks_per_beat(&ts);
             let tpm = DEFAULT_GRID.ticks_per_measure(&ts);
@@ -106,6 +123,8 @@ impl ScoreTiming {
 
         Self {
             bpm,
+            first_change,
+            measure_bpm,
             measure_starts,
             measure_ticks,
             ticks_per_beat,
@@ -200,15 +219,16 @@ impl ScoreTiming {
 
     /// Whether bar `idx` comes before the score's first tempo change, so it
     /// plays the start tempo (and a ramp scales it) (#385).
-    pub fn follows_start(&self, _idx: usize) -> bool {
-        unimplemented!("#385: tempo changes per bar")
+    pub fn follows_start(&self, idx: usize) -> bool {
+        self.first_change.is_none_or(|first| idx < first)
     }
 
     /// The tempo bar `idx` plays: the start tempo given to
     /// [`Self::from_score`] before the first change, the written one after.
-    pub fn bpm_in_measure(&self, _idx: usize) -> u32 {
-        unimplemented!("#385: tempo changes per bar")
+    pub fn bpm_in_measure(&self, idx: usize) -> u32 {
+        self.measure_bpm.get(idx).copied().unwrap_or(self.bpm)
     }
+
     pub fn measure_count(&self) -> usize {
         self.measure_ticks.len()
     }

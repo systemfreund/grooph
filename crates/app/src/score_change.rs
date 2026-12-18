@@ -25,12 +25,12 @@ pub(crate) enum ScoreChange {
     Appended,
     /// Endless mode dropped the first bar, `ticks` long.
     DroppedFront { ticks: u64 },
-    /// The BPM setting of the page shown changed, the notes did not. A
-    /// saved score keeps its tempo, so in the score tab this is an unsaved
-    /// change of its score.
+    /// The score tab's tempo (its start tempo or a tempo change) was
+    /// edited, the notes did not change: an unsaved change of its score.
     Tempo,
-    /// The tempo played changed, nothing to save: a ramp's step, or the
-    /// tempo of a link that brought its own rhythm.
+    /// The tempo played changed, nothing to save: a ramp's step, the tempo
+    /// of Practice or the metronome, or of a link that brought its own
+    /// rhythm.
     Timing,
     /// Another document is shown: what plays is another score.
     Switched,
@@ -130,13 +130,10 @@ impl Grooph {
         self.score_changed(ScoreChange::Replaced(origin));
     }
 
-    /// A tempo change of the page shown: a saved score keeps its tempo, so
-    /// the score tab's tempo is an unsaved change of its score. Each page
-    /// has its own tempo, so a change on another page leaves it alone.
+    /// A tempo edit of the score tab: its tempos are part of its score, so
+    /// an unsaved change of it, whichever page is shown.
     fn mark_tempo_unsaved(&mut self) {
-        if self.editor.document == Document::Score {
-            self.editor.docs.score.dirty = true;
-        }
+        self.editor.docs.score.dirty = true;
     }
 
     /// The running score of endless mode is no saved one.
@@ -439,9 +436,10 @@ mod tests {
     fn a_tempo_change_anchors_the_clock_and_marks_the_shown_score_unsaved() {
         let mut app = practice_app();
         play_at(&mut app, 30.0);
-        app.tab_playback_mut().bpm += 10;
+        // Practice's tempo is a setting: a timing change (#385).
         let before = clock::now_seconds();
-        app.score_changed(ScoreChange::Tempo);
+        let doc = app.document();
+        app.set_page_bpm(doc, app.page_bpm(doc) + 10);
         assert_anchored_at(&app, 30.0, before);
         // The marks stay; Practice's rhythm keeps no tempo.
         assert!(app.playback_ctl.accuracy.tracker.mark_for_onset(0).is_some());

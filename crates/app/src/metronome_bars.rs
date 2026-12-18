@@ -234,6 +234,7 @@ impl Doc for MetronomeDoc {
     fn edit_score_by(&mut self, edit: &mut dyn FnMut(&mut Score)) -> bool {
         let before = self.score.clone();
         edit(&mut self.score);
+        self.score.keep_tempo_rule();
         let meter = before.measures()[0].time_signature();
         let kept = match self.score.measures() {
             [bar] => bar.time_signature() == meter,

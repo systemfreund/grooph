@@ -1272,6 +1272,12 @@ impl MetronomeSource {
         if !params.ramp.enabled || params.bpm == 0 || self.tick_source.in_count_in() {
             return 1.0;
         }
+        // Bars from the first tempo change on play their written tempo
+        // (#385); the ramp speeds up the bars before it.
+        let bar = params.timing.measure_at_global_tick(self.tick_source.cursor());
+        if !params.timing.follows_start(bar) {
+            return 1.0;
+        }
         // A loop is one pass through the loop range; a new range's from
         // the barline it takes over at.
         let bars = self.tick_source.loop_len();

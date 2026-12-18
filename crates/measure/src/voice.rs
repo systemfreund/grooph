@@ -35,6 +35,9 @@ pub type VoiceIdx = usize;
 pub struct Measure {
     /// Never empty; every voice in the same meter.
     voices: Vec<VoiceBar>,
+    /// The tempo change on its downbeat (#385), within
+    /// [`crate::tempo::MIN_BPM`]..=[`crate::tempo::MAX_BPM`].
+    tempo: Option<u32>,
 }
 
 /// One voice of a [`Measure`]: a sequence of beats filling its meter.
@@ -64,6 +67,9 @@ struct RawMeasure {
     beats: Option<Vec<StoredBeat>>,
     #[serde(flatten)]
     anchors: OldAnchors,
+    /// Saved only with a tempo change (#385), as a bare number.
+    #[serde(default, deserialize_with = "present")]
+    tempo: Option<u32>,
 }
 
 /// A [`VoiceBar`] as saved.
@@ -100,7 +106,12 @@ impl TryFrom<RawMeasure> for Measure {
     type Error = InvalidMeasure;
 
     fn try_from(raw: RawMeasure) -> Result<Self, Self::Error> {
-        let RawMeasure { time_signature, voices, beats, anchors } = raw;
+        let RawMeasure { time_signature, voices, beats, anchors, tempo } = raw;
+        if let Some(bpm) = tempo
+            && !(crate::tempo::MIN_BPM..=crate::tempo::MAX_BPM).contains(&bpm)
+        {
+            return Err(InvalidMeasure::TempoOutOfRange { bpm });
+        }
         let voices = match (voices, beats) {
             (Some(voices), _) if !voices.is_empty() => voices,
             (_, Some(beats)) => vec![RawVoice { beats, anchors }],
@@ -110,7 +121,7 @@ impl TryFrom<RawMeasure> for Measure {
             .into_iter()
             .map(|voice| VoiceBar::checked(voice, time_signature))
             .collect::<Result<_, _>>()?;
-        Ok(Measure { voices })
+        Ok(Measure { voices, tempo })
     }
 }
 
@@ -118,9 +129,12 @@ impl Serialize for Measure {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // A map, like the measures saved before voices.
         use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(2))?;
+        let mut map = serializer.serialize_map(Some(2 + usize::from(self.tempo.is_some())))?;
         map.serialize_entry("time_signature", &self.time_signature())?;
         map.serialize_entry("voices", &self.voices)?;
+        if let Some(bpm) = self.tempo {
+            map.serialize_entry("tempo", &bpm)?;
+        }
         map.end()
     }
 }
@@ -261,25 +275,24 @@ impl Measure {
 
     /// A measure of one voice, a note or a rest on every beat unit.
     pub fn new_init(time_signature: TimeSignature, init: BeatKind) -> Self {
-        Measure { voices: vec![VoiceBar::new_init(time_signature, init)] }
+        Measure { voices: vec![VoiceBar::new_init(time_signature, init)], tempo: None }
     }
 
     /// The tempo change on this bar's downbeat (quarters per minute), if
     /// it has one (#385).
     pub fn tempo_change(&self) -> Option<u32> {
-        unimplemented!("#385: tempo changes per bar")
+        self.tempo
     }
 
     /// Set or clear the bar's tempo change. Only [`crate::Score`] calls
     /// it, so the score's tempo rule holds.
-    #[cfg_attr(not(test), expect(dead_code, reason = "#385: Score sets it once implemented"))]
-    pub(crate) fn set_tempo_change(&mut self, _bpm: Option<u32>) {
-        unimplemented!("#385: tempo changes per bar")
+    pub(crate) fn set_tempo_change(&mut self, bpm: Option<u32>) {
+        self.tempo = bpm;
     }
 
     /// The measure without its tempo change.
     pub fn without_tempo_change(self) -> Self {
-        unimplemented!("#385: tempo changes per bar")
+        Measure { tempo: None, ..self }
     }
 
     /// The voices, the first one upper.
@@ -313,7 +326,7 @@ impl Measure {
 
     /// Voice `voice` alone, as a measure of its own, if there is one.
     pub fn single_voice(&self, voice: VoiceIdx) -> Option<Measure> {
-        self.voices.get(voice).map(|v| Measure { voices: vec![v.clone()] })
+        self.voices.get(voice).map(|v| Measure { voices: vec![v.clone()], tempo: None })
     }
 
     /// Voice `voice` all `init` again, a note or a rest on every beat unit;
@@ -327,7 +340,10 @@ impl Measure {
 
     /// A measure of rests in `time_signature`, as many voices as this one.
     pub fn empty_like(&self, time_signature: TimeSignature) -> Self {
-        Measure { voices: vec![VoiceBar::new_init(time_signature, Rest); self.voices.len()] }
+        Measure {
+            voices: vec![VoiceBar::new_init(time_signature, Rest); self.voices.len()],
+            tempo: self.tempo,
+        }
     }
 
     /// The voice a new head of `instrument` goes to in this measure when it

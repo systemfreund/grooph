@@ -10,7 +10,6 @@
 
 use crate::documents::Document;
 use crate::pickers::silent_bars_label;
-use crate::score_change::ScoreChange;
 use crate::{Grooph, TransportState, platform};
 use eframe::egui::{
     self, Align, Button, Color32, Context, Event, FontId, Frame, Layout, Margin, PointerButton,
@@ -342,8 +341,7 @@ impl Grooph {
     /// (`♩ = 140`) with − and + beside it, and the fullscreen button.
     fn tempo_row(&mut self, ui: &mut Ui) {
         let music = self.ui.fonts.music_font_id.family.clone();
-        let bpm =
-            self.playback_ctl.playback.ramp_bpm.unwrap_or(self.playback_ctl.settings.metronome.bpm);
+        let bpm = self.played_bar_bpm().unwrap_or(self.playback_ctl.settings.metronome.bpm);
         let mut step = 0;
         let mut fullscreen = false;
         let frame = Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin {
@@ -381,10 +379,9 @@ impl Grooph {
     /// One BPM faster (`delta` 1) or slower (-1), within the tempo range:
     /// the metronome's tempo.
     pub(crate) fn step_bpm(&mut self, delta: i64) {
-        let metronome = &mut self.playback_ctl.settings.metronome;
-        let bpm = (i64::from(metronome.bpm) + delta).clamp(MIN_BPM.into(), MAX_BPM.into());
-        metronome.bpm = bpm as u32;
-        self.score_changed(ScoreChange::Tempo);
+        let metronome = self.playback_ctl.settings.metronome.bpm;
+        let bpm = (i64::from(metronome) + delta).clamp(MIN_BPM.into(), MAX_BPM.into());
+        self.set_page_bpm(Document::Metronome, bpm as u32);
     }
 
     /// The metronome's settings, for the model.

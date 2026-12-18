@@ -4,8 +4,8 @@
 //! | Parameter | Meaning |
 //! |-----------|---------|
 //! | `v`       | Link version, see below; [`SharedLink::to_url`] always writes the current one |
-//! | `bpm`     | Tempo in quarter notes per minute, 20-300 |
-//! | `r`       | Rhythm in the text notation of [`grooph_measure::notation`], on the one line or a drum kit's ([`is_kit`]) |
+//! | `bpm`     | Tempo in quarter notes per minute, 20-300; the tempo of the page the link opens. Not written for the score tab, whose tempo is in `r`; read, it wins over `r`'s first `♩=` |
+//! | `r`       | Rhythm in the text notation of [`grooph_measure::notation`], on the one line or a drum kit's ([`is_kit`]); with tempo changes (`♩=96` at the start of a bar), and for the score tab its start tempo in the first bar |
 //! | `ts`      | Time signature, e.g. `7/8`; default for `r`, the generator's meter, or on its own the metronome in that meter (the rhythm stays) |
 //! | `groups`  | Grouping of `ts`, e.g. `3+2+2` for 7/8, one the meter offers ([`TimeSignature::groupings`]); default the usual one |
 //! | `sub`     | Generator subdivision: `8`, `16`, `3` (triplets) or `mix` |
@@ -47,7 +47,9 @@ use grooph_measure::generator::{
     GeneratorSettings, MAX_BARS, MAX_COMPLEXITY, Subdivision, supports_time_signature,
 };
 use grooph_measure::grid::DEFAULT_GRID;
-use grooph_measure::notation::{format_score, parse_score};
+use grooph_measure::notation::{
+    format_score, format_score_with_tempo, parse_score, parse_score_stated,
+};
 use grooph_measure::swing::{MAX_SWING_PERCENT, MIN_SWING_PERCENT, Swing, SwingUnit};
 use grooph_measure::tempo::{DEFAULT_BPM, MAX_BPM, MIN_BPM};
 use grooph_measure::{
@@ -135,6 +137,8 @@ fn parse_query_with_default_version(
     let mut hidden_rests = None;
     let mut score_tab = false;
     let mut chords = None;
+    // The tempo bar 1 of `r` states (`♩=96`), in quarters in every version.
+    let mut stated = None;
     let mut strum = None;
     let mut strum_spread = None;
 
@@ -218,7 +222,8 @@ fn parse_query_with_default_version(
             Some(ts) => format!("{ts} {text}"),
             None => text,
         };
-        let mut score = parse_score(&text).map_err(|e| format!("rhythm: {e}"))?;
+        let (mut score, tempo) = parse_score_stated(&text).map_err(|e| format!("rhythm: {e}"))?;
+        stated = tempo;
         score.hidden_rests = hidden_rests.unwrap_or_default();
         Some(LinkContent::Score(score))
     } else if generator {
@@ -274,6 +279,14 @@ fn parse_query_with_default_version(
         && let Some(ts) = content.as_ref().and_then(LinkContent::first_time_signature)
     {
         bpm = Some(quarter_bpm(tempo, ts));
+    }
+    // `bpm=` wins over bar 1's `♩=`, and is then the score's start tempo.
+    let mut content = content;
+    if let Some(LinkContent::Score(score)) = &mut content {
+        bpm = bpm.or(stated);
+        if let Some(tempo) = bpm {
+            score.set_start_bpm(tempo);
+        }
     }
 
     if bpm.is_none() && swing.is_none() && content.is_none() && chords.is_none() {
@@ -470,13 +483,24 @@ impl SharedLink {
         }
         match &self.content {
             None => {}
+            // A score tab's tempo is its own: its start tempo in bar 1 and
+            // its changes, without `bpm`.
+            Some(LinkContent::Score(score)) if self.score_tab => {
+                let mut score = score.clone();
+                if let Some(bpm) = self.bpm {
+                    score.set_start_bpm(bpm);
+                }
+                params.retain(|(k, _)| *k != "bpm");
+                params.push(("r", format_score_with_tempo(&score)?));
+                if let Some(code) = hidden_rests_code(score.hidden_rests) {
+                    params.push(("hiderests", code.into()));
+                }
+                params.push(("p", "score".into()));
+            }
             Some(LinkContent::Score(score)) => {
                 params.push(("r", format_score(score)?));
                 if let Some(code) = hidden_rests_code(score.hidden_rests) {
                     params.push(("hiderests", code.into()));
-                }
-                if self.score_tab {
-                    params.push(("p", "score".into()));
                 }
             }
             Some(LinkContent::Metronome(ts)) => push_meter(&mut params, *ts),
@@ -550,7 +574,10 @@ impl SharedLink {
 /// (subdivision=s): click bar …, strong on 1, medium on each beat group's
 /// start, soft between".
 pub fn describe(link: &SharedLink) -> String {
-    let bpm = link.bpm.unwrap_or(DEFAULT_BPM);
+    let bpm = match &link.content {
+        Some(LinkContent::Score(score)) => link.bpm.unwrap_or(score.start_bpm()),
+        _ => link.bpm.unwrap_or(DEFAULT_BPM),
+    };
     // Without a meter the app keeps the one it has: only tempo and swing.
     let Some(ts) = link.content.as_ref().and_then(LinkContent::first_time_signature) else {
         let mut text = format!("the meter left as it is, at {bpm} BPM (quarter notes)");
@@ -586,6 +613,14 @@ pub fn describe(link: &SharedLink) -> String {
         );
     }
     let _ = write!(text, " at {bpm} BPM (quarter notes)");
+    if let Some(LinkContent::Score(score)) = &link.content
+        && score.has_tempo_changes()
+    {
+        let changes: Vec<String> = (0..score.len())
+            .filter_map(|idx| score.tempo_change(idx).map(|t| format!("bar {}: ♩={t}", idx + 1)))
+            .collect();
+        let _ = write!(text, ", tempo changes at {}", changes.join(", "));
+    }
     let click = link.click.clone().unwrap_or_else(|| meter_click_bar(ts));
     let notation = format_bar(&click).unwrap_or_default();
     // The picker's bars by name and rule, any other with where its clicks

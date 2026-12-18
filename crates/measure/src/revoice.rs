@@ -91,6 +91,8 @@ pub fn revoice(
         out.doubled_instruments().is_empty() || !measure.doubled_instruments().is_empty()
     );
     debug_assert_eq!(sound(&out), sound(measure));
+    // The tempo change is the bar's, not its notes'.
+    out.set_tempo_change(measure.tempo_change());
     Some(out)
 }
 

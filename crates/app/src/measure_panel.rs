@@ -333,7 +333,9 @@ impl Grooph {
         // Respelling the bar only while a menu shows it.
         let clean_up = || !metronome && self.can_clean_up_current_measure();
         let kit = !self.staff_model().one_line();
-        let menu = BarMenu { metronome, kit, bars, clean_up: &clean_up };
+        let has_change = self.editor.doc().score().tempo_change(cursor_bar).is_some();
+        let tempo = tempo_entries(self.document(), cursor_bar, has_change);
+        let menu = BarMenu { metronome, kit, bars, bar: cursor_bar, tempo, clean_up: &clean_up };
         if (resp.secondary_clicked() || resp.long_touched())
             && let Some(pos) = resp.interact_pointer_pos()
             && let Some(idx) =
@@ -420,6 +422,10 @@ impl Grooph {
             }
             Some(BarAction::Clear) => self.clear_current_measure(),
             Some(BarAction::Delete) => self.remove_current_measure(),
+            Some(BarAction::TempoChange(idx)) => self.open_bar_tempo(idx),
+            Some(BarAction::RemoveTempo(idx)) => {
+                self.edit_score_tempo(true, |score| score.set_tempo_change(idx, None));
+            }
             None => {}
         }
     }
@@ -691,6 +697,20 @@ impl Grooph {
             if resp.contains_pointer() && resp.ctx.input(|i| i.pointer.any_pressed()) {
                 self.push_pointer_tap();
             }
+            return;
+        }
+        // A tap on a bar's "♩ = 96" opens the BPM picker for its change.
+        if resp.clicked()
+            && self.document() == crate::documents::Document::Score
+            && let Some(pos) = resp.interact_pointer_pos()
+            && let Some(idx) = (0..self.editor.doc().score().len()).find(|&idx| {
+                staff
+                    .placed(idx)
+                    .and_then(|p| p.tempo_mark.as_ref())
+                    .is_some_and(|mark| mark.rect.expand(4.0).contains(pos))
+            })
+        {
+            self.open_bar_tempo(idx);
             return;
         }
         // A tap there changes the click's level, which also picks the voice
@@ -1069,18 +1089,22 @@ enum BarAction {
     Revoice,
     Clear,
     Delete,
+    /// Open the BPM picker for the bar's tempo change (#385).
+    TempoChange(usize),
+    /// Remove the bar's tempo change.
+    RemoveTempo(usize),
 }
 
 /// Whether the bar menu of `bar` (from 0) on `doc`'s page offers *Tempo
 /// change…* and *Remove tempo change* (#385): only in the Score tab, never on
 /// bar 1, the removal only on a bar with a change.
-#[cfg_attr(not(test), expect(dead_code, reason = "#385: the bar menu asks it once implemented"))]
 pub(crate) fn tempo_entries(
-    _doc: crate::documents::Document,
-    _bar: usize,
-    _has_change: bool,
+    doc: crate::documents::Document,
+    bar: usize,
+    has_change: bool,
 ) -> (bool, bool) {
-    unimplemented!("#385: tempo changes in the bar menu")
+    let offered = doc == crate::documents::Document::Score && bar > 0;
+    (offered, offered && has_change)
 }
 
 /// The bar menu's entries: in the metronome's one bar only "Clear".
@@ -1090,6 +1114,10 @@ struct BarMenu<'a> {
     /// On the kit's staff: the bar can be revoiced.
     kit: bool,
     bars: usize,
+    /// The bar the menu is for (from 0) and whether it offers *Tempo
+    /// change…* and *Remove tempo change* (see [`tempo_entries`]).
+    bar: usize,
+    tempo: (bool, bool),
     /// Whether "Clean up bar" would change the bar; greyed out otherwise.
     /// Asked only while the menu is shown.
     clean_up: &'a dyn Fn() -> bool,
@@ -1108,6 +1136,12 @@ impl BarMenu<'_> {
         }
         if !self.metronome && self.kit && row(ui, "Revoice bar…".into(), true) {
             *action = Some(BarAction::Revoice);
+        }
+        if self.tempo.0 && row(ui, "Tempo change…".into(), true) {
+            *action = Some(BarAction::TempoChange(self.bar));
+        }
+        if self.tempo.1 && row(ui, "Remove tempo change".into(), true) {
+            *action = Some(BarAction::RemoveTempo(self.bar));
         }
         if !self.metronome && row(ui, "Duplicate bar".into(), true) {
             *action = Some(BarAction::Duplicate);
