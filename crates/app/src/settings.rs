@@ -106,11 +106,56 @@ pub(crate) struct DeviceSettings {
     /// The custom drum maps, by device key (see [`crate::drum_map`]); a
     /// device without one plays by the built-in table.
     pub(crate) drum_maps: DrumMaps,
+    /// The MIDI output the chords go to (see [`crate::midi_out`]).
+    pub(crate) midi_out: MidiOutSettings,
 }
 
 impl Default for DeviceSettings {
     fn default() -> Self {
-        Self { latency_enabled: true, offset: 0.0, midi_port_id: None, drum_maps: DrumMaps::new() }
+        Self {
+            latency_enabled: true,
+            offset: 0.0,
+            midi_port_id: None,
+            drum_maps: DrumMaps::new(),
+            midi_out: MidiOutSettings::default(),
+        }
+    }
+}
+
+/// The MIDI output: the chords of the played progression sent as notes to a
+/// synth or a DAW, timed with the click.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct MidiOutSettings {
+    /// The port the chords are sent to; reconnected on start.
+    pub(crate) port_id: Option<String>,
+    /// The channel of the notes, 1 to 16.
+    pub(crate) channel: u8,
+    /// The velocity of the note-ons, 1 to 127.
+    pub(crate) velocity: u8,
+    /// The delay (ms) from a note's sound on the audio output to the synth:
+    /// the notes are sent this much ahead. About the output's buffer.
+    pub(crate) latency_ms: f32,
+    /// Whether the chord pad (the chords the click sounds) plays. Off
+    /// silences the pad only; the MIDI notes are sent either way.
+    pub(crate) chord_pad: bool,
+}
+
+impl Default for MidiOutSettings {
+    fn default() -> Self {
+        Self { port_id: None, channel: 1, velocity: 100, latency_ms: 20.0, chord_pad: true }
+    }
+}
+
+impl MidiOutSettings {
+    /// The MIDI channel as sent (0 to 15), the velocity clamped to 1 to 127.
+    pub(crate) fn wire_channel_and_velocity(&self) -> (u8, u8) {
+        (self.channel.clamp(1, 16) - 1, self.velocity.clamp(1, 127))
+    }
+
+    /// The latency in seconds.
+    pub(crate) fn latency_s(&self) -> f64 {
+        f64::from(self.latency_ms.max(0.0)) / 1000.0
     }
 }
 
@@ -155,4 +200,32 @@ pub(crate) struct EditorSettings {
     /// The voicing of a new drum groove ("Write new grooves as"): a preset,
     /// or one copied from a score.
     pub(crate) new_groove_voicing: Voicing,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midi_out_starts_on_channel_1_at_velocity_100_with_20_ms_latency_and_the_pad() {
+        let settings = MidiOutSettings::default();
+        assert_eq!(settings.port_id, None);
+        assert_eq!(settings.channel, 1);
+        assert_eq!(settings.velocity, 100);
+        assert_eq!(settings.latency_ms, 20.0);
+        assert!(settings.chord_pad);
+    }
+
+    #[test]
+    fn midi_out_sends_channels_0_to_15_and_clamps_velocity_and_latency() {
+        let at = |channel, velocity| MidiOutSettings { channel, velocity, ..Default::default() };
+        assert_eq!(at(1, 100).wire_channel_and_velocity(), (0, 100));
+        assert_eq!(at(16, 100).wire_channel_and_velocity(), (15, 100));
+        assert_eq!(at(0, 0).wire_channel_and_velocity(), (0, 1));
+        assert_eq!(at(10, 200).wire_channel_and_velocity(), (9, 127));
+        let late = MidiOutSettings { latency_ms: 35.0, ..Default::default() };
+        assert!((late.latency_s() - 0.035).abs() < 1e-12);
+        let negative = MidiOutSettings { latency_ms: -5.0, ..Default::default() };
+        assert_eq!(negative.latency_s(), 0.0);
+    }
 }

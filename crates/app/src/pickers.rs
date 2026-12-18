@@ -47,6 +47,8 @@ pub(crate) const SIDES: [(bool, &str); 2] = [(true, "Above"), (false, "Below")];
 /// Setting edited in the picker dialog ([`Grooph::settings_picker`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Picker {
+    /// The MIDI output the chords go to (More > MIDI out).
+    MidiOutput,
     /// A songbook's song to play on the metronome (More > Songs).
     Songs,
     TimeSignature,
@@ -493,6 +495,7 @@ impl Grooph {
                 Picker::PlayAlong => "Play along",
                 Picker::Library => "Library",
                 Picker::Songs => "Songs",
+                Picker::MidiOutput => "MIDI out",
                 Picker::Mixer => "Mixer",
                 Picker::Settings => "Settings",
                 Picker::Help => "Help",
@@ -553,6 +556,7 @@ impl Grooph {
                     false
                 }
                 Picker::Songs => self.songs_panel(ui),
+                Picker::MidiOutput => self.midi_out_choices(ui),
                 Picker::Settings => {
                     self.settings_panel(ui);
                     false

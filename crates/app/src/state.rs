@@ -231,6 +231,19 @@ impl ScrollTween {
 pub(crate) struct MidiState {
     pub(crate) input: Option<MidiInput>,
     pub(crate) available_ports: Vec<String>,
+    /// MIDI out (see `crate::midi_out`): the output the chords go to, shared
+    /// with the audio's chord sink. `None` where there is no output.
+    pub(crate) output: Option<crate::midi_out::SharedOutput>,
+    /// The output's ports as last listed.
+    pub(crate) output_ports: Vec<grooph_midi::MidiOutPort>,
+    /// The channel (0 to 15) and velocity of the sink the audio has, `None`
+    /// while it has none. Reset when the audio is made anew.
+    pub(crate) output_applied: Option<(u8, u8)>,
+    /// The saved port is to be connected once ports can be listed (on the web,
+    /// after access is granted).
+    pub(crate) output_pending: bool,
+    /// Why the last connect failed, shown in the picker.
+    pub(crate) output_error: Option<String>,
 }
 
 /// Microphone hit input. Open only while it is needed: in use, the

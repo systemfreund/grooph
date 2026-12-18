@@ -1761,7 +1761,9 @@ name = "grooph-audio"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "grooph-clock",
  "grooph-measure",
+ "grooph-midi",
  "log",
  "rodio",
  "serde",
@@ -1824,8 +1826,12 @@ name = "grooph-midi"
 version = "0.1.0"
 dependencies = [
  "grooph-clock",
+ "js-sys",
  "midir",
  "thiserror 2.0.21",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

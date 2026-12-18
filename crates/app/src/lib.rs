@@ -20,6 +20,8 @@ mod metronome_bars;
 mod metronome_trainer;
 mod metronome_view;
 mod midi_input;
+mod midi_out;
+mod midi_out_panel;
 mod mixer_panel;
 mod notice;
 mod persist;
@@ -491,9 +493,20 @@ impl App for Grooph {
         if audio_state == PlayerState::Playing && self.playback_ctl.audio.is_none() {
             debug!("Creating audio engine.");
             self.playback_ctl.audio = grooph_audio::Audio::new(self.tab_playback().bpm);
+            // A new engine has no chord sink yet: `sync_chord_midi` gives it one.
+            self.playback_ctl.midi.output_applied = None;
             if let Some(audio) = &mut self.playback_ctl.audio {
                 audio.set_seed(crate::platform::random_seed());
             }
+        }
+
+        // A saved MIDI out port is reconnected once the output can list ports
+        // (on the web, after the browser granted access).
+        if self.playback_ctl.midi.output_pending
+            && self.midi_out().is_some_and(|output| crate::midi_out::lock(output).is_ready())
+        {
+            self.playback_ctl.midi.output_pending = false;
+            self.refresh_midi_out();
         }
 
         let playback_options = self.playback_options();
@@ -506,8 +519,18 @@ impl App for Grooph {
         if let Some(audio) = &mut engine {
             audio.set_audio_settings(self.playback_ctl.audio_cfg.settings);
             audio.set_playback_options(playback_options);
+            self.sync_chord_midi(audio);
+            // The web sends the chord notes from the frame; natively a thread does.
+            audio.pump_chord_midi(grooph_clock::now_seconds());
             if let Some(after) = audio.update(&audio_state, bpm, self.played_score(), now) {
                 ui.ctx().request_repaint_after(after);
+            }
+            // The web's frame sends the notes it is due, so keep the frames coming.
+            #[cfg(target_arch = "wasm32")]
+            if audio_state == PlayerState::Playing
+                && self.playback_ctl.midi.output_applied.is_some()
+            {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
             }
             output_lost = audio.take_output_lost();
         }
@@ -592,6 +615,7 @@ impl Grooph {
             ramp: self.played_ramp(),
             click: self.played_click_bars(),
             chords: self.chords.clone(),
+            chord_pad: self.playback_ctl.devices.midi_out.chord_pad,
             // The metronome plays its click bar and counter rhythm alone.
             played: if self.metronome_mode() {
                 Played::Clicks
@@ -1491,6 +1515,21 @@ impl Grooph {
             let _ = input.connect(idx);
         }
 
+        // MIDI out: the saved port is reconnected at the first frame where
+        // ports can be listed (see `Grooph::refresh_midi_out`).
+        let midi_out_pending = state.devices.midi_out.port_id.is_some();
+        let midi_out = if embed.is_some() {
+            None
+        } else {
+            match grooph_midi::MidiOutput::new() {
+                Ok(output) => Some(Arc::new(std::sync::Mutex::new(output))),
+                Err(err) => {
+                    warn!("Failed to initialize MIDI out: {:?}", err);
+                    None
+                }
+            }
+        };
+
         let platform = PlatformRuntime::new();
         platform.install_listeners(cc.egui_ctx.clone());
         if embed.is_none() {
@@ -1536,7 +1575,15 @@ impl Grooph {
                 devices: state.devices,
                 feedback: state.feedback,
                 accuracy: AccuracyState::default(),
-                midi: MidiState { input: midi_input, available_ports: midi_input_ports },
+                midi: MidiState {
+                    input: midi_input,
+                    available_ports: midi_input_ports,
+                    output: midi_out,
+                    output_ports: Vec::new(),
+                    output_applied: None,
+                    output_pending: midi_out_pending,
+                    output_error: None,
+                },
                 mic: MicState::default(),
                 play_along: PlayAlongState::default(),
                 loop_play: LoopPlayback::default(),
