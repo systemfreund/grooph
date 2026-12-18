@@ -23,6 +23,9 @@ pub struct MidiSyncInput {
     connection: Option<MidiInputConnection<()>>,
     ports: Vec<MidiInputPort>,
     transport: Arc<Mutex<TransportClock>>,
+    /// Called from the MIDI thread when Start, Continue or Stop arrives, so
+    /// that the app wakes up and takes the event (see [`Self::set_event_notifier`]).
+    notifier: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg_attr(
@@ -50,7 +53,15 @@ impl MidiSyncInput {
             connection: None,
             ports,
             transport: Arc::new(Mutex::new(TransportClock::default())),
+            notifier: None,
         })
+    }
+
+    /// Call `notifier` from the MIDI thread when a transport event (Start,
+    /// Continue or Stop) arrives, so that a UI that is idle wakes up and takes
+    /// it. It applies from the next connection. Clock pulses do not call it.
+    pub fn set_event_notifier(&mut self, notifier: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.notifier = notifier;
     }
 
     fn transport(&self) -> std::sync::MutexGuard<'_, TransportClock> {
@@ -97,6 +108,7 @@ impl MidiSyncInput {
         let midi_in = self.midi_in.take().ok_or(Error::NotConnected)?;
         let port = self.ports.get(port_index).ok_or(Error::NoDevicesAvailable)?.clone();
         let transport = Arc::clone(&self.transport);
+        let notifier = self.notifier.clone();
         self.transport().detach();
         let connection = match midi_in.connect(
             &port,
@@ -104,6 +116,11 @@ impl MidiSyncInput {
             move |_timestamp, message, _| {
                 let mut transport = transport.lock().unwrap_or_else(PoisonError::into_inner);
                 transport.process(message, clock_now());
+                drop(transport);
+                // Start 0xFA, Continue 0xFB, Stop 0xFC: not the clock 0xF8.
+                if let (Some(notify), Some(0xFA..=0xFC)) = (&notifier, message.first()) {
+                    notify();
+                }
             },
             (),
         ) {
@@ -142,6 +159,12 @@ impl MidiSyncInput {
     /// The BPM the clock pulses estimate.
     pub fn bpm(&self) -> f32 {
         self.transport().bpm()
+    }
+
+    /// Whether a pulse has come since the last Start, Continue or Stop (the
+    /// position is known from such a pulse on).
+    pub fn has_pulse(&self) -> bool {
+        self.transport().has_pulse()
     }
 
     /// The position in quarter notes at app-clock time `now`, counted from

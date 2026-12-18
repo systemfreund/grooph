@@ -13,6 +13,10 @@ use crate::input::{ClockSync, ClockSyncConfig};
 /// MIDI clock pulses per quarter note.
 pub const PULSES_PER_QUARTER: u32 = 24;
 
+/// How far past the last pulse (s) the position is extrapolated: the output
+/// latency the caller looks ahead by, and no more, so a stalled clock stops.
+const MAX_LOOKAHEAD_S: f64 = 0.25;
+
 const MIDI_CLOCK: u8 = 0xF8;
 const MIDI_START: u8 = 0xFA;
 const MIDI_CONTINUE: u8 = 0xFB;
@@ -79,10 +83,14 @@ impl TransportClock {
             Some(&MIDI_CONTINUE) => {
                 self.running = true;
                 self.started = true;
+                // The last pulse is from before the stop: nothing is extrapolated
+                // from it. The position waits for the next pulse.
+                self.last_pulse = None;
                 self.events.push_back(Transport::Continue);
             }
             Some(&MIDI_STOP) => {
                 self.running = false;
+                self.last_pulse = None;
                 self.events.push_back(Transport::Stop);
             }
             _ => {}
@@ -106,6 +114,12 @@ impl TransportClock {
         *self = Self::with_config(config);
     }
 
+    /// Whether a pulse has come since the last Start, Continue or Stop: the
+    /// position is extrapolated only from such a pulse.
+    pub fn has_pulse(&self) -> bool {
+        self.last_pulse.is_some()
+    }
+
     /// Whether the transport runs (between Start or Continue and Stop).
     pub fn running(&self) -> bool {
         self.running
@@ -126,7 +140,9 @@ impl TransportClock {
         let fraction = match self.last_pulse {
             Some(last) if self.running => {
                 let period = 60.0 / (f64::from(self.bpm()) * f64::from(PULSES_PER_QUARTER));
-                ((now - last) / period).clamp(0.0, 1.0)
+                // A time ahead of the last pulse, not a pulse: the caller asks
+                // for the position when its sound plays, the output's latency ahead.
+                ((now - last).clamp(0.0, MAX_LOOKAHEAD_S)) / period
             }
             _ => 0.0,
         };
@@ -231,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn position_is_extrapolated_between_pulses_and_held_at_the_next_one() {
+    fn position_is_extrapolated_between_pulses_and_held_after_the_lookahead() {
         let mut clock = TransportClock::default();
         let period = tick_period(120.0);
         play_pulses(&mut clock, 3, period);
@@ -239,9 +255,21 @@ mod tests {
         // Half a pulse after the last one: half a step past its position.
         let half = clock.quarters_at(last + period / 2.0).unwrap();
         assert!((half - (2.5 / 24.0)).abs() < 1e-6, "{half}");
-        // A stalled clock stops at the next pulse's position, it does not run on.
-        let stalled = clock.quarters_at(last + 10.0 * period).unwrap();
-        assert!((stalled - 3.0 / 24.0).abs() < 1e-9, "{stalled}");
+        // A stalled clock stops at the lookahead's end, it does not run on.
+        let stalled = clock.quarters_at(last + 10.0).unwrap();
+        let held = (2.0 + MAX_LOOKAHEAD_S / period) / 24.0;
+        assert!((stalled - held).abs() < 1e-6, "{stalled} vs {held}");
+    }
+
+    #[test]
+    fn a_continue_does_not_extrapolate_from_the_last_pulse_before_the_stop() {
+        let mut clock = TransportClock::default();
+        play_pulses(&mut clock, 3, tick_period(120.0));
+        clock.process(&[MIDI_STOP], START_AT + 1.0);
+        clock.process(&[MIDI_CONTINUE], START_AT + 5.0);
+        // Until the next pulse the position is that of the pulses counted so far.
+        let at = clock.quarters_at(START_AT + 5.1).unwrap();
+        assert!((at - 2.0 / 24.0).abs() < 1e-9, "{at}");
     }
 
     #[test]
