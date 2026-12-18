@@ -50,6 +50,12 @@ pub(crate) fn loop_error(target: f64, cursor: f64, loop_ticks: f64) -> f64 {
     if d > loop_ticks / 2.0 { d - loop_ticks } else { d }
 }
 
+/// The beat of the grid from `origin` at or before `tick`.
+fn beat_at_or_before(tick: f64, origin: f64) -> f64 {
+    let tpq = ticks_per_quarter();
+    origin + ((tick - origin) / tpq + 1e-9).floor() * tpq
+}
+
 /// Whether a click (a beat of the grid from `origin`) lies in `[lo, hi)`.
 /// A seek over a click skips it (forward) or plays it again (backward), so
 /// the settle phase seeks only where none lies.
@@ -117,7 +123,11 @@ pub(crate) fn steer_seek(
     follow_seek: Option<f64>,
 ) -> (Option<f64>, bool) {
     if seek_now {
-        return (Some(at.target), false);
+        // The play restarted at the loop's start, and the clock's beat may be
+        // just behind the position: a seek past it would skip its click. The
+        // seek lands on the beat (its click plays at the landing); the settle
+        // phase then closes the rest of the offset.
+        return (Some(beat_at_or_before(at.target, at.loop_start)), false);
     }
     if pending {
         return (None, false);
@@ -583,9 +593,11 @@ mod tests {
         };
         let snap = steer_seek(false, false, false, &at(tpq, 0.0), Some(tpq));
         assert_eq!(snap, (Some(tpq), false));
-        // A Continue seeks even with one in flight.
+        // A Continue seeks even with one in flight, to the beat at or before the target.
         let cont = steer_seek(true, true, true, &at(tpq, 0.0), None);
         assert_eq!(cont, (Some(tpq), false));
+        let just_after = steer_seek(true, false, false, &at(1.055 * tpq, 0.0), None);
+        assert_eq!(just_after, (Some(tpq), false));
         // Within the threshold while settling: the phase is over.
         let done = steer_seek(false, false, true, &at(tpq, tpq), None);
         assert_eq!(done, (None, true));
