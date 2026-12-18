@@ -20,6 +20,7 @@ use grooph_measure::click::ClickBars;
 use grooph_measure::generator::Subdivision;
 use grooph_measure::grid::DEFAULT_GRID;
 use grooph_measure::head::MixerGroup;
+use grooph_measure::strum::{ChordStyle, StrokeDirection};
 use grooph_measure::swing::Swing;
 use grooph_measure::tempo::ScoreTiming;
 use grooph_measure::{BarRange, Instrument, Score};
@@ -278,6 +279,9 @@ pub struct PlaybackOptions {
     /// Whether the chord pad, the chords the click sounds, plays. False
     /// silences the pad only: chord MIDI out is unaffected.
     pub chord_pad: bool,
+    /// How the chords sound: as blocks, or stroke by stroke following a
+    /// strum pattern. Only matters with `chords`.
+    pub chord_style: ChordStyle,
     /// What the played score is.
     pub played: Played,
     /// The bars that play and loop (the loop range); `None` plays and loops
@@ -298,6 +302,7 @@ impl Default for PlaybackOptions {
             click: ClickBars::default(),
             chords: None,
             chord_pad: true,
+            chord_style: ChordStyle::Block,
             played: Played::default(),
             range: None,
         }
@@ -652,6 +657,7 @@ impl Audio {
             Some(chords) => schedule.with_chords(chords.clone()),
             None => schedule,
         };
+        let schedule = schedule.with_chord_style(options.chord_style.clone());
         let count_in =
             if options.count_in { count_in_plan(score, options.range).map(Arc::new) } else { None };
         let plan = PlaybackPlan {
@@ -951,6 +957,26 @@ fn count_in_plan(score: &Score, range: Option<BarRange>) -> Option<CountInPlan> 
 /// the shared `PlaybackState` for cross-thread communication with the app.
 /// Most notes a chord sounds as MIDI at once.
 const MAX_HELD: usize = 16;
+/// Most strummed notes queued at once: one stroke's notes, the queue being
+/// cleared at each stroke.
+const MAX_PENDING: usize = 16;
+/// How much louder an accented stroke sounds, pad and MIDI alike.
+const ACCENT_GAIN: f32 = 1.25;
+
+/// A note of a stroke waiting for its spread time.
+#[derive(Clone, Copy)]
+struct PendingNote {
+    /// The sample it sounds at.
+    due: u64,
+    note: u8,
+    accent: bool,
+    /// Whether the pad sounds it (false: MIDI only, with the pad silenced).
+    pad: bool,
+    gain: f32,
+}
+
+const EMPTY_PENDING: PendingNote =
+    PendingNote { due: 0, note: 0, accent: false, pad: false, gain: 0.0 };
 
 struct MetronomeSource {
     shared_state: Arc<Mutex<PlaybackState>>,
@@ -978,6 +1004,10 @@ struct MetronomeSource {
     /// The notes of the chord sounding as MIDI, for their note-offs.
     held: [u8; MAX_HELD],
     held_len: usize,
+    /// The strummed notes not sounded yet, in the order they sound (see
+    /// [`MetronomeSource::stroke_event`]).
+    pending: [PendingNote; MAX_PENDING],
+    pending_len: usize,
     /// Every sound started, with the bar it sounded in (`None` in the
     /// count-in), for the tests.
     #[cfg(test)]
@@ -1036,6 +1066,8 @@ impl MetronomeSource {
             playout: None,
             held: [0; MAX_HELD],
             held_len: 0,
+            pending: [EMPTY_PENDING; MAX_PENDING],
+            pending_len: 0,
             #[cfg(test)]
             heard: Vec::new(),
         }
@@ -1142,6 +1174,79 @@ impl MetronomeSource {
         }
     }
 
+    /// A stroke of the strum pattern over the chord in `slot` of global bar
+    /// `bar`: the previous stroke's notes end, and this one's notes are queued
+    /// to sound `spread_ms` apart, low to high (down) or high to low (up).
+    /// A note of the previous stroke not yet sounded is dropped.
+    fn stroke_event(&mut self, bar: u64, slot: u8, index: u16, silenced: bool) {
+        self.pending_len = 0;
+        self.release_held();
+        if silenced {
+            return;
+        }
+        let schedule = &self.local_params.plan.schedule;
+        let (Some(stroke), Some(spread_ms), Some(notes)) =
+            (schedule.stroke_at(index), schedule.spread_ms(), schedule.voicing_at(bar, slot))
+        else {
+            return;
+        };
+        let n = notes.len();
+        if n == 0 {
+            return;
+        }
+        let spread = u64::from(spread_ms) * u64::from(self.sample_rate) / 1000;
+        let level = sounds::CHORD_GAIN / n as f32;
+        let gain = if stroke.accent { level * ACCENT_GAIN } else { level };
+        let pad = self.local_params.plan.chord_pad;
+        let now = self.samples_processed as u64;
+        for k in 0..n.min(MAX_PENDING) {
+            let note = match stroke.direction {
+                StrokeDirection::Down => notes[k],
+                StrokeDirection::Up => notes[n - 1 - k],
+            };
+            self.pending[k] = PendingNote {
+                due: now + k as u64 * spread,
+                note,
+                accent: stroke.accent,
+                pad,
+                gain,
+            };
+            self.pending_len = k + 1;
+        }
+    }
+
+    /// Sounds the queued strummed notes that are due: their MIDI note-on, and
+    /// their pad note.
+    fn play_due_notes(&mut self) {
+        let now = self.samples_processed as u64;
+        let mut i = 0;
+        while i < self.pending_len {
+            let p = self.pending[i];
+            if p.due > now {
+                i += 1;
+                continue;
+            }
+            self.pending_len -= 1;
+            self.pending[i] = self.pending[self.pending_len];
+            if self.midi_on {
+                let record = if p.accent {
+                    midi_out::accent_note_record(p.note, now)
+                } else {
+                    midi_out::note_record(true, p.note, now)
+                };
+                self.midi_ring.push(record);
+                if self.held_len < MAX_HELD {
+                    self.held[self.held_len] = p.note;
+                    self.held_len += 1;
+                }
+            }
+            if p.pad {
+                let hz = sounds::midi_hz(p.note);
+                self.voices.trigger(sounds::Patch::Pad { hz: vec![hz], gain: p.gain });
+            }
+        }
+    }
+
     /// Note-offs for the notes of the chord that sounds as MIDI.
     fn release_held(&mut self) {
         let sample = self.samples_processed as u64;
@@ -1193,10 +1298,11 @@ impl Iterator for MetronomeSource {
         }
         self.update_shared_state();
         // Playback stopped or the score has no chords any more: no note stays on.
-        if self.held_len > 0
+        if (self.held_len > 0 || self.pending_len > 0)
             && (self.player_state != PlayerState::Playing
                 || !self.local_params.plan.schedule.has_chords())
         {
+            self.pending_len = 0;
             self.release_held();
         }
 
@@ -1214,6 +1320,13 @@ impl Iterator for MetronomeSource {
             let mute = self.local_params.plan.gap.mute;
             for i in 0..self.triggered.len() {
                 let sound = self.triggered[i];
+                if let SoundType::Stroke { bar: stroke_bar, slot, index } = sound {
+                    let silenced = muted && sound.muted_by(mute);
+                    #[cfg(test)]
+                    self.heard.push((bar.map(|b| b.bar), sound));
+                    self.stroke_event(stroke_bar, slot, index, silenced);
+                    continue;
+                }
                 if let SoundType::Chord { bar: chord_bar, slot } = sound {
                     let silenced = muted && sound.muted_by(mute);
                     #[cfg(test)]
@@ -1239,6 +1352,7 @@ impl Iterator for MetronomeSource {
             }
         }
 
+        self.play_due_notes();
         self.samples_processed += 1;
         if self.samples_processed.is_multiple_of(1024) {
             self.rendered.store(self.samples_processed as u64, Ordering::Relaxed);
@@ -1380,6 +1494,63 @@ mod tests {
         audio.set_seed(7);
         assert_eq!(lock(&audio.shared_state).params.seed, 7);
         assert!(audio.playback_position().is_some());
+    }
+
+    /// A sink for the strum allocation test: it takes what it is sent.
+    struct QuietSink;
+
+    impl TimedMidiSink for QuietSink {
+        fn send_at(&mut self, _at_seconds: f64, _bytes: &[u8]) {}
+        fn all_notes_off(&mut self, _channel: u8) {}
+    }
+
+    /// Strummed chord MIDI sounds without allocating on the audio thread. The
+    /// pad is off here: a pad note still allocates its voice (see the note on
+    /// [`VoiceMixer::trigger`]), which is not the MIDI path.
+    #[test]
+    fn strummed_chord_midi_does_not_allocate() {
+        use grooph_measure::grid::DEFAULT_GRID;
+        use grooph_measure::strum::{ChordStyle, Stroke, StrokeDirection, StrumPattern};
+
+        let ts = TimeSignature::FOUR_FOUR;
+        let q = DEFAULT_GRID.ticks_per_beat(&ts);
+        let pattern = StrumPattern::new(
+            DEFAULT_GRID.ticks_per_measure(&ts),
+            vec![
+                Stroke { offset_ticks: 0, direction: StrokeDirection::Down, accent: true },
+                Stroke { offset_ticks: q, direction: StrokeDirection::Up, accent: false },
+                Stroke { offset_ticks: 2 * q, direction: StrokeDirection::Down, accent: false },
+                Stroke { offset_ticks: 3 * q, direction: StrokeDirection::Up, accent: false },
+            ],
+        )
+        .unwrap();
+
+        let mut audio = Audio::new(100).unwrap();
+        audio.set_audio_settings(silent_settings());
+        audio.skip_output = true;
+        audio.set_chord_midi(Some(Box::new(QuietSink)), 0, 100);
+        audio.set_playback_options(PlaybackOptions {
+            chords: Some(ChordProgression::parse("Am|F").unwrap()),
+            chord_pad: false,
+            chord_style: ChordStyle::Strum { pattern, spread_ms: 20 },
+            ..Default::default()
+        });
+        let score = score_of(ts, 2);
+        audio.update(&PlayerState::Playing, 100, &score, 0.0);
+        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), 48_000);
+
+        // Pick up the plan and the first strokes before counting. The sounds
+        // the tests log (`heard`) grow their buffer here, not while counting.
+        source.heard.reserve(100_000);
+        for _ in 0..(48_000 / 2) {
+            source.next();
+        }
+        let n = count_allocations(|| {
+            for _ in 0..(48_000 * 5) {
+                source.next();
+            }
+        });
+        assert_eq!(n, 0, "allocations while strumming MIDI");
     }
 
     #[test]

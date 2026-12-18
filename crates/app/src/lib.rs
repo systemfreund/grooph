@@ -1,5 +1,6 @@
 mod accuracy;
 mod calibration;
+mod chord_style_panel;
 mod clock;
 mod documents;
 mod drift_chart;
@@ -73,8 +74,8 @@ use crate::platform::{PlatformRuntime, VisibilityEvent};
 use crate::play_along::PlayAlongState;
 use crate::score_change::{Origin, ScoreChange};
 use crate::settings::{
-    DeviceSettings, EditorSettings, FeedbackSettings, GeneratorConfig, PlaybackSettings,
-    TabPlayback, ViewSettings,
+    ChordSettings, DeviceSettings, EditorSettings, FeedbackSettings, GeneratorConfig,
+    PlaybackSettings, TabPlayback, ViewSettings,
 };
 use crate::shell::{ShellState, Tab};
 use crate::state::{
@@ -96,7 +97,7 @@ use grooph_measure::editing::Modification;
 use grooph_measure::generator::GeneratorSettings;
 use grooph_measure::swing::Swing;
 use grooph_measure::tempo::ScoreTiming;
-use grooph_measure::{Beat, BeatKind};
+use grooph_measure::{Beat, BeatKind, ChordStyle};
 use grooph_midi::MidiInput;
 use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
@@ -137,6 +138,10 @@ pub struct Grooph {
     /// The chord progression of the last link opened, shared again with
     /// the share link. Not saved yet, and nothing edits or plays it yet.
     pub(crate) chords: Option<ChordProgression>,
+    /// The chord style of the last link opened with a strum, until another
+    /// link or the picker changes it; else the chord settings' style (see
+    /// [`Grooph::effective_chord_style`]).
+    pub(crate) chord_style: Option<ChordStyle>,
 }
 
 pub(crate) const PERSISTED_STATE_VERSION: u8 = 6;
@@ -236,6 +241,8 @@ pub(crate) struct PersistedState {
     view: ViewSettings,
     /// How the editors write (the voicing of a new drum groove).
     editor: EditorSettings,
+    /// How the chord progression sounds: a block, or strummed.
+    chords: ChordSettings,
     /// The metronome's click bars, counter rhythms and ratio names of
     /// every meter, and the meter it clicks.
     metronome: SavedMetronome,
@@ -269,6 +276,7 @@ impl Default for PersistedState {
             feedback: FeedbackSettings::default(),
             view: ViewSettings::default(),
             editor: EditorSettings::default(),
+            chords: ChordSettings::default(),
             metronome: SavedMetronome::default(),
             tab: Tab::Metronome,
             editing: false,
@@ -295,6 +303,7 @@ impl PersistedState {
             feedback: ctl.feedback,
             view: app.ui.view,
             editor: app.editor.settings,
+            chords: ctl.chords.clone(),
             metronome: SavedMetronome::of(&docs.metronome),
             tab: app.tab(),
             editing: app.ui.mode == Mode::Edit,
@@ -616,6 +625,7 @@ impl Grooph {
             click: self.played_click_bars(),
             chords: self.chords.clone(),
             chord_pad: self.playback_ctl.devices.midi_out.chord_pad,
+            chord_style: self.effective_chord_style(),
             // The metronome plays its click bar and counter rhythm alone.
             played: if self.metronome_mode() {
                 Played::Clicks
@@ -1120,6 +1130,18 @@ impl Grooph {
         }
         // The link's progression replaces the one held, none if it has none.
         self.chords = link.chords;
+        // A link's strum plays for the session, as its chords do; one without
+        // a strum leaves the chord style the user chose.
+        self.chord_style = match link.chord_style {
+            ChordStyle::Strum { .. } => Some(link.chord_style),
+            ChordStyle::Block => None,
+        };
+    }
+
+    /// The chord style that plays: the link's strum for the session, else
+    /// the chord settings'.
+    pub(crate) fn effective_chord_style(&self) -> ChordStyle {
+        self.chord_style.clone().unwrap_or_else(|| self.playback_ctl.chords.style())
     }
 
     /// Whether `link`'s rhythm opens on the practice page: one of the one
@@ -1573,6 +1595,7 @@ impl Grooph {
                 audio_cfg: AudioConfig { settings: state.audio_settings },
                 playback: PlaybackState::default(),
                 devices: state.devices,
+                chords: state.chords,
                 feedback: state.feedback,
                 accuracy: AccuracyState::default(),
                 midi: MidiState {
@@ -1607,6 +1630,7 @@ impl Grooph {
                 embed: embed.map(|params| Embed::new(&cc.egui_ctx, params)),
             },
             chords: None,
+            chord_style: None,
         };
         // The page the More screen was opened from, then the saved tab;
         // Practice for the score tab while it is hidden.
@@ -2188,6 +2212,58 @@ mod tests {
         });
         assert!(app.ui.dialogs.pending_load.is_some());
         assert!(app.metronome_mode());
+    }
+
+    #[test]
+    fn a_link_strum_plays_for_the_session_and_is_shared_with_its_chords() {
+        use super::Grooph;
+        use grooph_measure::ChordStyle;
+
+        let cc = crate::test_support::creation_context(eframe::egui::Context::default());
+        let mut app = Grooph::new(&cc);
+        assert_eq!(app.effective_chord_style(), ChordStyle::Block);
+        let link =
+            grooph_link::parse_query("v=2&ts=4/4&chords=Am|F&strum=q@D+e@U").unwrap().unwrap();
+        app.open_link(link);
+        assert!(matches!(app.effective_chord_style(), ChordStyle::Strum { .. }));
+        let url = app.shared_link().to_url("/").unwrap();
+        assert!(url.contains("&strum="), "{url}");
+        // A link without a strum leaves the chord style the user chose.
+        app.open_link(grooph_link::parse_query("v=2&ts=4/4&chords=Am|F").unwrap().unwrap());
+        assert_eq!(app.effective_chord_style(), ChordStyle::Block);
+        // A strum in the settings is not shared without its chords.
+        app.playback_ctl.chords.pattern = Some("q@D e@U".into());
+        app.chords = None;
+        app.chord_style = None;
+        assert!(matches!(app.effective_chord_style(), ChordStyle::Strum { .. }));
+        assert!(!app.shared_link().to_url("/").unwrap().contains("strum"));
+    }
+
+    #[test]
+    fn a_strum_reaches_the_playback_options_from_a_link_or_a_picked_preset() {
+        use super::Grooph;
+        use grooph_measure::ChordStyle;
+
+        let cc = crate::test_support::creation_context(eframe::egui::Context::default());
+        let mut app = Grooph::new(&cc);
+        assert_eq!(app.playback_options().chord_style, ChordStyle::Block);
+        app.open_link(
+            grooph_link::parse_query("v=2&ts=4/4&chords=Am|F&strum=q@D+e@U").unwrap().unwrap(),
+        );
+        assert!(matches!(app.playback_options().chord_style, ChordStyle::Strum { .. }));
+        // A link without a strum drops the session's strum.
+        app.open_link(grooph_link::parse_query("v=2&ts=4/4&chords=Am|F").unwrap().unwrap());
+        assert_eq!(app.playback_options().chord_style, ChordStyle::Block);
+        // A picked preset is the saved style: it reaches the options too.
+        app.playback_ctl.chords.pattern = Some("q@D e@D q@U e@D".into());
+        app.playback_ctl.chords.spread_ms = 20;
+        assert_eq!(
+            app.playback_options().chord_style,
+            ChordStyle::Strum {
+                pattern: grooph_measure::StrumPattern::parse("q@D e@D q@U e@D").unwrap(),
+                spread_ms: 20,
+            }
+        );
     }
 
     #[test]
