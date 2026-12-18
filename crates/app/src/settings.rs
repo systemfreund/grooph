@@ -12,10 +12,11 @@ use crate::guide::Guide;
 use crate::play_along::PlayAlongSettings;
 use crate::{CountingSettings, StickingSettings};
 use grooph_audio::{GapClick, TempoRamp};
-use grooph_measure::Voicing;
+use grooph_link::MAX_STRUM_SPREAD_MS;
 use grooph_measure::generator::GeneratorSettings;
 use grooph_measure::swing::Swing;
 use grooph_measure::tempo::DEFAULT_BPM;
+use grooph_measure::{ChordStyle, StrumPattern, Voicing};
 use serde::{Deserialize, Serialize};
 
 /// How the rhythm or click is played: tempo, count-in, swing and the
@@ -193,6 +194,55 @@ pub(crate) struct ViewSettings {
     pub(crate) show_score_tab: bool,
 }
 
+/// How the chord progression sounds: all its tones at once, held (the
+/// default), or strummed with a pattern of strokes (see
+/// [`grooph_measure::strum`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ChordSettings {
+    /// The strum pattern, one bar of the rhythm notation; `None` plays the
+    /// chords as a block. A pattern that does not parse plays as a block.
+    pub(crate) pattern: Option<String>,
+    /// The time between a stroke's first and last tone, 0 to 100 ms.
+    pub(crate) spread_ms: u16,
+    /// The text of the custom pattern field, kept while a preset is picked.
+    pub(crate) custom: String,
+}
+
+/// The pattern a new custom field starts with: the folk pattern.
+const FOLK_PATTERN: &str = "q@D e@D e@U r:e e@U e@D e@U";
+
+/// The presets of the chord style picker: name and pattern, each one bar of
+/// four beats (a pattern restarts at every measure).
+pub(crate) const STRUM_PRESETS: [(&str, &str); 5] = [
+    ("Quarters down", "q@D q@D q@D q@D"),
+    ("Eighths down-up", "e@D e@U e@D e@U e@D e@U e@D e@U"),
+    ("Folk", FOLK_PATTERN),
+    ("Offbeat up", "r:e e@U r:e e@U r:e e@U r:e e@U"),
+    ("Sixteenths", "s@D s@U r:s s@U s@D s@U r:s s@U s@D s@U r:s s@U s@D s@U r:s s@U"),
+];
+
+/// The spread a new strum starts with, in milliseconds.
+pub(crate) const DEFAULT_SPREAD_MS: u16 = 15;
+
+impl Default for ChordSettings {
+    fn default() -> Self {
+        Self { pattern: None, spread_ms: DEFAULT_SPREAD_MS, custom: FOLK_PATTERN.to_owned() }
+    }
+}
+
+impl ChordSettings {
+    /// The chord style these settings play.
+    pub(crate) fn style(&self) -> ChordStyle {
+        match self.pattern.as_deref().map(StrumPattern::parse) {
+            Some(Ok(pattern)) => {
+                ChordStyle::Strum { pattern, spread_ms: self.spread_ms.min(MAX_STRUM_SPREAD_MS) }
+            }
+            _ => ChordStyle::Block,
+        }
+    }
+}
+
 /// How the editors write: the rule a new drum groove gets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -214,6 +264,36 @@ mod tests {
         assert_eq!(settings.velocity, 100);
         assert_eq!(settings.latency_ms, 20.0);
         assert!(settings.chord_pad);
+    }
+
+    #[test]
+    fn chords_are_block_by_default_and_a_pattern_that_does_not_parse_plays_as_block() {
+        let settings = ChordSettings::default();
+        assert_eq!(settings.style(), ChordStyle::Block);
+        let broken = ChordSettings { pattern: Some("q@R".into()), ..Default::default() };
+        assert_eq!(broken.style(), ChordStyle::Block);
+    }
+
+    #[test]
+    fn a_saved_pattern_plays_strummed_at_its_spread() {
+        let settings =
+            ChordSettings { pattern: Some("q@D e@U".into()), spread_ms: 40, ..Default::default() };
+        let ChordStyle::Strum { pattern, spread_ms } = settings.style() else {
+            panic!("strummed");
+        };
+        assert_eq!(pattern.strokes().len(), 2);
+        assert_eq!(spread_ms, 40);
+    }
+
+    #[test]
+    fn every_preset_is_one_bar_of_four_beats() {
+        for (name, text) in STRUM_PRESETS {
+            let pattern = StrumPattern::parse(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let beat = grooph_measure::grid::DEFAULT_GRID
+                .ticks_of(&grooph_measure::duration::q())
+                .unwrap();
+            assert_eq!(pattern.bar_ticks(), 4 * beat, "{name}");
+        }
     }
 
     #[test]

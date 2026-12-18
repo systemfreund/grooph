@@ -1671,6 +1671,9 @@ impl Grooph {
             self.refresh_midi_out();
             self.ui.dialogs.picker = Some(Picker::MidiOutput);
         }
+        if value_row(ui, "🎸   Chord style", &self.chord_style_label()).clicked() {
+            self.ui.dialogs.picker = Some(Picker::ChordStyle);
+        }
         // Next to the MIDI device it listens to: the other inputs and every
         // latency.
         if value_row(ui, "🎯   Play along", &self.play_along_label()).clicked() {

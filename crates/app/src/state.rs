@@ -8,7 +8,7 @@ use crate::persist::StateBackup;
 use crate::pickers::Picker;
 use crate::platform::PlatformRuntime;
 use crate::play_along::PlayAlongState;
-use crate::settings::{DeviceSettings, FeedbackSettings, TabPlayback, ViewSettings};
+use crate::settings::{ChordSettings, DeviceSettings, FeedbackSettings, TabPlayback, ViewSettings};
 use crate::shell::ShellState;
 use crate::{Host, Mode, TransportState};
 use eframe::egui::TextStyle;
@@ -301,6 +301,8 @@ pub(crate) struct PlaybackController {
     pub(crate) audio_cfg: AudioConfig,
     /// Output latency and the MIDI input port.
     pub(crate) devices: DeviceSettings,
+    /// How the chord progression sounds (the picker's, saved).
+    pub(crate) chords: ChordSettings,
     /// Timing feedback, beat flash and play-along input.
     pub(crate) feedback: FeedbackSettings,
     pub(crate) playback: PlaybackState,

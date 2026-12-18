@@ -4,6 +4,7 @@ use grooph_measure::generator::Subdivision;
 use grooph_measure::ghost::ghost_onsets;
 use grooph_measure::grid::DEFAULT_GRID;
 use grooph_measure::onsets::HeadOnset;
+use grooph_measure::strum::{ChordStyle, Stroke};
 use grooph_measure::tempo::ScoreTiming;
 use grooph_measure::{Instrument, Score, Technique, VoiceBar};
 use std::collections::BTreeMap;
@@ -40,6 +41,13 @@ pub(crate) enum SoundType {
     Chord {
         bar: u64,
         slot: u8,
+    },
+    /// Stroke `index` of the strum pattern (see [`ChordStyle::Strum`]) over
+    /// the chord in `slot` of global bar `bar`.
+    Stroke {
+        bar: u64,
+        slot: u8,
+        index: u16,
     },
 }
 
@@ -103,7 +111,8 @@ impl SoundType {
             | SoundType::Beat
             | SoundType::Ghost
             | SoundType::Kit(_)
-            | SoundType::Chord { .. } => mute == GapMute::Everything,
+            | SoundType::Chord { .. }
+            | SoundType::Stroke { .. } => mute == GapMute::Everything,
         }
     }
 
@@ -116,7 +125,10 @@ impl SoundType {
             | SoundType::CounterMedium
             | SoundType::CounterSoft => settings.metronome_muted,
             SoundType::AccentedBeat | SoundType::Beat | SoundType::Ghost => settings.rhythm_muted,
-            SoundType::CountIn | SoundType::CountInSoft | SoundType::Chord { .. } => false,
+            SoundType::CountIn
+            | SoundType::CountInSoft
+            | SoundType::Chord { .. }
+            | SoundType::Stroke { .. } => false,
             SoundType::Kit(_) => settings.kit_muted,
         };
         let profile = match self {
@@ -138,7 +150,9 @@ impl SoundType {
             SoundType::CounterSoft => {
                 SoundProfile { freq_mult: 4.0, gain: COUNTER_SOFT_GAIN * settings.counter }
             }
-            SoundType::Chord { .. } => SoundProfile { freq_mult: 1.0, gain: CHORD_GAIN },
+            SoundType::Chord { .. } | SoundType::Stroke { .. } => {
+                SoundProfile { freq_mult: 1.0, gain: CHORD_GAIN }
+            }
             SoundType::Kit(hit) => SoundProfile {
                 freq_mult: 1.0,
                 gain: hit.level_gain() * settings.kit.of(hit.instrument),
@@ -155,6 +169,8 @@ pub(crate) struct Schedule {
     chords: Option<ChordProgression>,
     /// The MIDI notes of each chord of each bar, voiced when the progression is set.
     voicings: Vec<Vec<Vec<u8>>>,
+    /// How the chords sound: as blocks, or stroke by stroke.
+    style: ChordStyle,
 }
 
 impl Schedule {
@@ -197,7 +213,7 @@ impl Schedule {
             }
         }
 
-        Self { map, chords: None, voicings: Vec::new() }
+        Self { map, chords: None, voicings: Vec::new(), style: ChordStyle::Block }
     }
 
     /// A schedule of clicks only ([`Played::Clicks`](crate::Played)): each
@@ -223,7 +239,7 @@ impl Schedule {
                 map.entry(timing.to_global_tick(idx, t)).or_default().push(sound);
             }
         }
-        Self { map, chords: None, voicings: Vec::new() }
+        Self { map, chords: None, voicings: Vec::new(), style: ChordStyle::Block }
     }
 
     /// The schedule with `chords` sounding over it: each bar's chords split
@@ -237,6 +253,29 @@ impl Schedule {
             .collect();
         self.chords = Some(chords);
         self
+    }
+
+    /// The schedule with its chords sounding in `style`: strumming replaces
+    /// each chord's block with the pattern's strokes.
+    pub(crate) fn with_chord_style(mut self, style: ChordStyle) -> Self {
+        self.style = style;
+        self
+    }
+
+    /// Stroke `index` of the strum pattern, if the chords strum.
+    pub(crate) fn stroke_at(&self, index: u16) -> Option<Stroke> {
+        match &self.style {
+            ChordStyle::Strum { pattern, .. } => pattern.strokes().get(usize::from(index)).copied(),
+            ChordStyle::Block => None,
+        }
+    }
+
+    /// Milliseconds between the notes of a stroke, if the chords strum.
+    pub(crate) fn spread_ms(&self) -> Option<u16> {
+        match &self.style {
+            ChordStyle::Strum { spread_ms, .. } => Some(*spread_ms),
+            ChordStyle::Block => None,
+        }
     }
 
     /// Whether the schedule has a chord progression.
@@ -295,10 +334,26 @@ impl Schedule {
         let ticks = u64::from(timing.ticks_per_measure(idx));
         let chords_of_bar = chords.chords_at((bar % chords.len() as u64) as usize);
         let n = chords_of_bar.len() as u64;
-        for slot in 0..n {
-            let at = measure_start + slot * ticks / n;
+        let ChordStyle::Strum { pattern, .. } = &self.style else {
+            for slot in 0..n {
+                let at = measure_start + slot * ticks / n;
+                if at >= start && (at as f64) < end {
+                    out.push(SoundType::Chord { bar, slot: slot as u8 });
+                }
+            }
+            return;
+        };
+        // The pattern restarts at each measure's start; its strokes are in
+        // order, so the first one past the measure ends the list.
+        for (index, stroke) in pattern.strokes().iter().enumerate() {
+            let o = u64::from(stroke.offset_ticks);
+            if o >= ticks {
+                break;
+            }
+            let at = measure_start + o;
             if at >= start && (at as f64) < end {
-                out.push(SoundType::Chord { bar, slot: slot as u8 });
+                let slot = chord_slot(o, ticks, n);
+                out.push(SoundType::Stroke { bar, slot, index: index as u16 });
             }
         }
     }
@@ -335,6 +390,12 @@ fn add_clicks(
         };
         map.entry(timing.performed_global_tick(idx, t)).or_default().push(sound);
     }
+}
+
+/// The chord of the `n` that sounds at tick `o` of a bar of `ticks`: the
+/// last one that starts at or before it (chord `k` starts at `k * ticks / n`).
+fn chord_slot(o: u64, ticks: u64, n: u64) -> u8 {
+    (0..n).rev().find(|&k| k * ticks / n <= o).unwrap_or(0) as u8
 }
 
 #[cfg(test)]

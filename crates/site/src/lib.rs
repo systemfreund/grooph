@@ -33,7 +33,7 @@ use grooph_measure::counting::{
 use grooph_measure::grid::DEFAULT_GRID;
 use grooph_measure::notation::parse_score;
 use grooph_measure::swing::{Swing, SwingUnit};
-use grooph_measure::{Beat, BeatKind, Measure};
+use grooph_measure::{Beat, BeatKind, ChordStyle, Measure};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -509,6 +509,7 @@ fn rhythm_block(notation: &str, attrs: &str, caption: &str) -> Result<String, St
         poly: None,
         score_tab: false,
         chords: None,
+        chord_style: ChordStyle::Block,
     };
     let href = link.to_url("/").ok_or_else(|| format!("rhythm '{notation}' has no link form"))?;
 

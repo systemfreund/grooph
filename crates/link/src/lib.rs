@@ -21,6 +21,8 @@
 //! | `counter` | The counter rhythm written out like `click`, for one whose clicks were edited; otherwise as `poly`. Not together with `poly` |
 //! | `hiderests` | The rests the drum kit's staff of `r` leaves out in bars of two voices: `lower` (the feet's) or `both`; default none ([`HiddenRests`]) |
 //! | `chords`  | A chord progression ([`ChordProgression`]): bars separated by `|`, chords in a bar by `+` (a space); with `ts` or `r`, or on its own; not with the generator. Its bars loop independently of the score's length |
+//! | `strum`   | The strum pattern of `chords` ([`StrumPattern`]): one bar in the rhythm notation, each note a stroke, `r:` a rest, `>` an accent, `@D` or `@U` the direction; only with `chords`. Absent: the chords sound all at once |
+//! | `strumms` | The spread of a stroke in milliseconds, 0-100, default 15; only with `strum` |
 //! | `p`       | The page `r` was shared from: `score` for the score tab, where it opens again ([`SharedLink::score_tab`]); without it a rhythm of the one line opens on the practice page, a kit's on the score tab |
 //!
 //! Any of `sub`, `lvl`, `bars`, `space` or `seed` selects the generator;
@@ -49,12 +51,19 @@ use grooph_measure::notation::{format_score, parse_score};
 use grooph_measure::swing::{MAX_SWING_PERCENT, MIN_SWING_PERCENT, Swing, SwingUnit};
 use grooph_measure::tempo::{DEFAULT_BPM, MAX_BPM, MIN_BPM};
 use grooph_measure::{
-    HiddenRests, Measure, ParseTimeSignatureError, Score, StaffKind, TimeSignature,
+    ChordStyle, HiddenRests, Measure, ParseTimeSignatureError, Score, StaffKind, StrumPattern,
+    TimeSignature,
 };
 use std::fmt::Write as _;
 
 /// Version [`SharedLink::to_url`] writes as `v`.
 pub const LINK_VERSION: u32 = 2;
+
+/// The spread of a strummed stroke in milliseconds when `strumms` is absent.
+pub const DEFAULT_STRUM_SPREAD_MS: u16 = 15;
+
+/// The largest spread `strumms` takes.
+pub const MAX_STRUM_SPREAD_MS: u16 = 100;
 
 /// What a link opens. Every part is optional; a link with only `bpm` just
 /// sets the tempo.
@@ -75,6 +84,9 @@ pub struct SharedLink {
     pub score_tab: bool,
     /// The chord progression (`chords`), looping on its own bars.
     pub chords: Option<ChordProgression>,
+    /// How the chords sound: all at once (`Block`, the default) or strummed
+    /// (`strum`, `strumms`); only with `chords`.
+    pub chord_style: ChordStyle,
 }
 
 #[derive(Clone, Debug)]
@@ -123,6 +135,8 @@ fn parse_query_with_default_version(
     let mut hidden_rests = None;
     let mut score_tab = false;
     let mut chords = None;
+    let mut strum = None;
+    let mut strum_spread = None;
 
     for pair in query.trim_start_matches('?').split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -152,6 +166,10 @@ fn parse_query_with_default_version(
             "hiderests" => hidden_rests = Some(parse_hidden_rests(&value)?),
             "p" => score_tab = parse_page(&value)?,
             "chords" => chords = Some(value),
+            "strum" => strum = Some(value),
+            "strumms" => {
+                strum_spread = Some(parse_in_range("strumms", &value, 0, MAX_STRUM_SPREAD_MS)?)
+            }
             _ => {}
         }
     }
@@ -182,6 +200,15 @@ fn parse_query_with_default_version(
     let chords = chords
         .map(|text| ChordProgression::parse(&text).map_err(|e| format!("chords: {e}")))
         .transpose()?;
+    let chord_style = match (strum, strum_spread) {
+        (None, None) => ChordStyle::Block,
+        (None, Some(_)) => return Err("strumms needs a strum pattern (strum)".into()),
+        (Some(_), _) if chords.is_none() => return Err("strum needs chords (chords)".into()),
+        (Some(text), spread) => ChordStyle::Strum {
+            pattern: StrumPattern::parse(&text).map_err(|e| format!("strum: {e}"))?,
+            spread_ms: spread.unwrap_or(DEFAULT_STRUM_SPREAD_MS),
+        },
+    };
     let content = if let Some(text) = rhythm {
         if generator {
             return Err("use either a rhythm (r) or generator parameters, not both".into());
@@ -252,7 +279,17 @@ fn parse_query_with_default_version(
     if bpm.is_none() && swing.is_none() && content.is_none() && chords.is_none() {
         Ok(None)
     } else {
-        Ok(Some(SharedLink { bpm, swing, content, click, counter, poly, score_tab, chords }))
+        Ok(Some(SharedLink {
+            bpm,
+            swing,
+            content,
+            click,
+            counter,
+            poly,
+            score_tab,
+            chords,
+            chord_style,
+        }))
     }
 }
 
@@ -479,6 +516,15 @@ impl SharedLink {
         }
         if let Some(progression) = &self.chords {
             params.push(("chords", progression.to_string()));
+        }
+        // A strum is read only with its chords, so it is written only with them.
+        if let (Some(_), ChordStyle::Strum { pattern, spread_ms }) =
+            (&self.chords, &self.chord_style)
+        {
+            params.push(("strum", pattern.to_string()));
+            if *spread_ms != DEFAULT_STRUM_SPREAD_MS {
+                params.push(("strumms", spread_ms.to_string()));
+            }
         }
         // The version alone opens nothing.
         if params.len() == 1 {
@@ -994,6 +1040,7 @@ mod tests {
             poly: None,
             score_tab: false,
             chords: None,
+            chord_style: ChordStyle::Block,
         };
         let url = generator.to_url("https://grooph.app/").unwrap();
         assert_eq!(
@@ -1294,6 +1341,7 @@ mod tests {
             poly: None,
             score_tab: false,
             chords: None,
+            chord_style: ChordStyle::Block,
         };
         let url = link.to_url("https://grooph.app/").unwrap();
         assert_eq!(url, "https://grooph.app/?v=2&bpm=96&r=3/4+%3Eq+t8+t8+r:t8+e+e+%7C+e.+s+q+r:q");
@@ -1531,6 +1579,65 @@ mod tests {
             let err = parse_query(query).unwrap_err();
             assert!(err.contains("chords"), "{query}: {err}");
         }
+    }
+
+    #[test]
+    fn strum_link_round_trips_its_pattern_and_spread() {
+        let link = parse("v=2&ts=4/4&chords=Am|F&strum=q@D+e@D+e@U+r:e+e@U+e@D+e@U&strumms=30");
+        let ChordStyle::Strum { pattern, spread_ms } = &link.chord_style else {
+            panic!("a strum style: {:?}", link.chord_style);
+        };
+        assert_eq!(pattern, &StrumPattern::parse("q@D e@D e@U r:e e@U e@D e@U").unwrap());
+        assert_eq!(*spread_ms, 30);
+        let url = link.to_url("/").unwrap();
+        assert!(url.contains("&strumms=30"), "{url}");
+        assert_eq!(
+            parse_query(url.split_once('?').unwrap().1).unwrap().unwrap().chord_style,
+            link.chord_style
+        );
+    }
+
+    #[test]
+    fn a_default_spread_is_not_written() {
+        let link = parse("v=2&ts=4/4&chords=Am|F&strum=q@D+e@U");
+        assert!(matches!(link.chord_style, ChordStyle::Strum { spread_ms: 15, .. }));
+        let url = link.to_url("/").unwrap();
+        assert!(url.contains("&strum="), "{url}");
+        assert!(!url.contains("strumms"), "{url}");
+        assert_eq!(
+            parse("v=2&ts=4/4&chords=Am|F&strum=q@D+e@U&strumms=15").chord_style,
+            link.chord_style
+        );
+    }
+
+    #[test]
+    fn a_link_without_strum_keeps_its_block_chords_byte_for_byte() {
+        let link = parse("v=2&ts=4/4&chords=Am|F");
+        assert_eq!(link.chord_style, ChordStyle::Block);
+        assert_eq!(link.to_url("/").unwrap(), "/?v=2&ts=4/4&chords=Am|F");
+    }
+
+    #[test]
+    fn strum_needs_chords_and_strumms_needs_strum() {
+        assert!(parse_query("ts=4/4&strum=q@D").unwrap_err().contains("chords"));
+        assert!(parse_query("v=2&ts=4/4&chords=Am&strumms=30").unwrap_err().contains("strum"));
+        assert!(
+            parse_query("v=2&ts=4/4&chords=Am&strum=q@D&strumms=101")
+                .unwrap_err()
+                .contains("strumms")
+        );
+        assert!(
+            parse_query("v=2&ts=4/4&chords=Am&strum=q@D&strumms=-1")
+                .unwrap_err()
+                .contains("strumms")
+        );
+    }
+
+    #[test]
+    fn an_invalid_strum_pattern_is_reported() {
+        let err = parse_query("v=2&ts=4/4&chords=Am&strum=q@R").unwrap_err();
+        assert!(err.contains("strum") && err.contains("q@R"), "{err}");
+        assert!(parse_query("v=2&ts=4/4&chords=Am&strum=r:q").unwrap_err().contains("strum"));
     }
 
     #[test]
