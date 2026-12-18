@@ -1,5 +1,6 @@
 //! The MIDI out picker (More > MIDI out): the port the chords are sent to,
-//! their channel, velocity and latency, and the chord pad switch.
+//! their channel, velocity and latency, the chord pad switch, and the drum
+//! score's switch and channel.
 
 use eframe::egui::{self, Ui};
 use log::warn;
@@ -119,6 +120,11 @@ impl Grooph {
         ui.weak("A correction for the synth's delay: the notes are sent this much ahead.");
         ui.add_space(8.0);
         switch_row(ui, "Chord pad", &mut settings.chord_pad);
+        switch_row(ui, "Drum score", &mut settings.drum_score);
+        if settings.drum_score {
+            ui.add(egui::Slider::new(&mut settings.drum_channel, 1..=16).text("Drum channel"));
+            ui.weak("The drum score's hits as notes, at the drum map's notes of the MIDI input.");
+        }
         close
     }
 }

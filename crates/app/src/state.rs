@@ -236,9 +236,9 @@ pub(crate) struct MidiState {
     pub(crate) output: Option<crate::midi_out::SharedOutput>,
     /// The output's ports as last listed.
     pub(crate) output_ports: Vec<grooph_midi::MidiOutPort>,
-    /// The channel (0 to 15) and velocity of the sink the audio has, `None`
-    /// while it has none. Reset when the audio is made anew.
-    pub(crate) output_applied: Option<(u8, u8)>,
+    /// What the sink the audio has was set to (see [`crate::midi_out::SinkSetting`]),
+    /// `None` while it has none. Reset when the audio is made anew.
+    pub(crate) output_applied: Option<crate::midi_out::SinkSetting>,
     /// The saved port is to be connected once ports can be listed (on the web,
     /// after access is granted).
     pub(crate) output_pending: bool,

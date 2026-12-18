@@ -865,6 +865,8 @@ mod tests {
             velocity: 90,
             latency_ms: 35.0,
             chord_pad: false,
+            drum_score: true,
+            drum_channel: 11,
         };
         let saved = ron::to_string(&state).unwrap();
         let (restored, backup) = restore(Some(&saved));

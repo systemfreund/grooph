@@ -6,11 +6,12 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use grooph_audio::Audio;
+use grooph_audio::{Audio, DrumNotes};
 use grooph_midi::{MidiOutPort, MidiOutput, TimedMidiSink};
 use log::warn;
 
 use crate::Grooph;
+use crate::drum_map::{DrumMapEntry, map_for};
 use crate::settings::MidiOutSettings;
 
 /// The output the app and the audio's chord sink share.
@@ -35,10 +36,27 @@ impl<T: TimedMidiSink> TimedMidiSink for Shared<T> {
     }
 }
 
-/// What the audio's chord sink should be: `Some((channel, velocity))` as
-/// sent (channel 0 to 15) while a port is connected, `None` otherwise.
-pub(crate) fn sink_setting(connected: bool, settings: &MidiOutSettings) -> Option<(u8, u8)> {
-    connected.then(|| settings.wire_channel_and_velocity())
+/// What the audio's sink is set to: the chord channel and velocity as sent
+/// (channel 0 to 15), and the drum notes when the drum score goes out.
+pub(crate) type SinkSetting = (u8, u8, Option<DrumNotes>);
+
+/// What the audio's sink should be while a port is connected, `None`
+/// otherwise. The drum notes are those of `drum_map`, the MIDI input's map.
+pub(crate) fn sink_setting(
+    connected: bool,
+    settings: &MidiOutSettings,
+    drum_map: &[DrumMapEntry],
+) -> Option<SinkSetting> {
+    connected.then(|| {
+        let (channel, velocity) = settings.wire_channel_and_velocity();
+        let drums = settings.drum_score.then(|| {
+            DrumNotes::new(
+                settings.wire_drum_channel(),
+                drum_map.iter().map(|e| (e.instrument, e.technique, e.note)),
+            )
+        });
+        (channel, velocity, drums)
+    })
 }
 
 /// What to do about the saved port, given whether a port is connected and
@@ -108,20 +126,21 @@ impl Grooph {
     }
 
     /// Gives `audio` the chord sink for the connected port, and its trim.
-    /// The sink is only changed when its channel or velocity changes or the
-    /// connection does: a new sink restarts the chord notes.
+    /// The sink is only changed when its channels, velocity or drum notes
+    /// change or the connection does: a new sink restarts the chord notes.
     pub(crate) fn sync_chord_midi(&mut self, audio: &mut Audio) {
         let settings = self.playback_ctl.devices.midi_out.clone();
         audio.set_midi_trim(settings.latency_s());
-        let wanted = sink_setting(self.midi_out_connected(), &settings);
+        let map = map_for(&self.playback_ctl.devices.drum_maps, self.connected_midi_port());
+        let wanted = sink_setting(self.midi_out_connected(), &settings, map);
         if wanted == self.playback_ctl.midi.output_applied {
             return;
         }
         match (wanted, self.midi_out().cloned()) {
-            (Some((channel, velocity)), Some(output)) => {
-                audio.set_chord_midi(Some(Box::new(Shared(output))), channel, velocity);
+            (Some((channel, velocity, drums)), Some(output)) => {
+                audio.set_chord_midi(Some(Box::new(Shared(output))), channel, velocity, drums);
             }
-            _ => audio.set_chord_midi(None, 0, 1),
+            _ => audio.set_chord_midi(None, 0, 1, None),
         }
         self.playback_ctl.midi.output_applied = wanted;
     }
@@ -130,6 +149,8 @@ impl Grooph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drum_map::GM_DRUM_MAP;
+    use grooph_measure::{Instrument, Technique};
     use std::sync::Mutex;
 
     /// A sink that records what it was given.
@@ -166,8 +187,32 @@ mod tests {
     #[test]
     fn the_sink_is_set_only_while_a_port_is_connected_with_its_channel_and_velocity() {
         let settings = MidiOutSettings { channel: 10, velocity: 90, ..Default::default() };
-        assert_eq!(sink_setting(false, &settings), None);
-        assert_eq!(sink_setting(true, &settings), Some((9, 90)));
+        assert_eq!(sink_setting(false, &settings, GM_DRUM_MAP), None);
+        assert_eq!(sink_setting(true, &settings, GM_DRUM_MAP), Some((9, 90, None)));
+    }
+
+    #[test]
+    fn the_drum_notes_are_set_only_with_the_drum_score_on_its_channel() {
+        let settings = MidiOutSettings { drum_score: true, drum_channel: 11, ..Default::default() };
+        let (_, _, drums) = sink_setting(true, &settings, GM_DRUM_MAP).unwrap();
+        let drums = drums.expect("the drum score is on");
+        assert_eq!(drums.channel(), 10);
+        assert_eq!(drums.note_of(Instrument::Kick, Technique::Normal), Some(35));
+    }
+
+    #[test]
+    fn a_drum_score_sent_on_a_map_reads_back_as_the_same_instruments() {
+        use crate::drum_map::{CustomDrumMap, lookup};
+        // The built-in table, and a learned one with a note the table lacks.
+        let mut learned = CustomDrumMap::default();
+        learned.assign(60, (Instrument::Snare, Technique::Rimshot));
+        for map in [GM_DRUM_MAP, learned.entries()] {
+            let drums = DrumNotes::new(9, map.iter().map(|e| (e.instrument, e.technique, e.note)));
+            for e in map {
+                let note = drums.note_of(e.instrument, e.technique).expect("sent");
+                assert_eq!(lookup(map, note), Some((e.instrument, e.technique)), "note {note}");
+            }
+        }
     }
 
     #[test]
