@@ -18,9 +18,10 @@ pub struct Chord {
     pub bass: Option<u8>,
 }
 
-/// The quality of a chord. Symbols of the qualities that sound as their
-/// seventh chord (`7b9`, `7#9`, `7#5`, `7b5`, `11`, `13`) are kept, but
-/// their [`Chord::pitch_classes`] are the seventh chord's.
+/// The quality of a chord. Each sounds its tones, tensions included: `7b9`
+/// is 1 3 5 b7 b9, `13` is 1 3 5 b7 9 13 (the 11 left out), `11` is
+/// 1 5 b7 9 11 (no 3), and `7alt` is 1 3 b7 #9 b13 (its 5 left out).
+/// [`Chord::pitch_classes`] gives those tones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChordQuality {
     Major,
@@ -45,6 +46,42 @@ pub enum ChordQuality {
     Dominant7Flat5,
     Thirteenth,
     Eleventh,
+    Dominant7Sharp9Sharp5,
+    Dominant7Flat9Sharp5,
+    Dominant7Flat5Flat9,
+    Dominant7Sharp11,
+    Dominant7Flat13,
+    Dominant7Flat9Flat13,
+    Dominant7Flat9Sharp11,
+    Dominant7Alt,
+    NinthSharp11,
+    NinthSharp5,
+    NinthSuspended4,
+    ThirteenthFlat9,
+    ThirteenthSharp11,
+    ThirteenthSuspended4,
+    SixthNinth,
+    MinorSixthNinth,
+    MinorNinth,
+    MinorEleventh,
+    MinorFlat6,
+    Major7Sharp11,
+    Major7Sharp5,
+    Major9,
+    MinorMajor9,
+    Minor7Flat9,
+    Add9,
+    MinorAdd9,
+    Dominant7Flat9Suspended4,
+    Dominant7Flat5Sharp9,
+    Dominant7Sharp9Sharp11,
+    MajorNinthSharp11,
+    NinthFlat5,
+    MajorThirteenth,
+    Dominant7Flat9Sharp9,
+    Dominant7Flat13Suspended4,
+    ThirteenthSharp9,
+    MinorAugmented,
 }
 
 /// Why a chord or progression did not parse.
@@ -72,7 +109,7 @@ pub struct ChordProgression {
 const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 
 impl ChordQuality {
-    pub const ALL: [ChordQuality; 22] = [
+    pub const ALL: [ChordQuality; 58] = [
         ChordQuality::Major,
         ChordQuality::Minor,
         ChordQuality::Dominant7,
@@ -95,6 +132,42 @@ impl ChordQuality {
         ChordQuality::Dominant7Flat5,
         ChordQuality::Thirteenth,
         ChordQuality::Eleventh,
+        ChordQuality::Dominant7Sharp9Sharp5,
+        ChordQuality::Dominant7Flat9Sharp5,
+        ChordQuality::Dominant7Flat5Flat9,
+        ChordQuality::Dominant7Sharp11,
+        ChordQuality::Dominant7Flat13,
+        ChordQuality::Dominant7Flat9Flat13,
+        ChordQuality::Dominant7Flat9Sharp11,
+        ChordQuality::Dominant7Alt,
+        ChordQuality::NinthSharp11,
+        ChordQuality::NinthSharp5,
+        ChordQuality::NinthSuspended4,
+        ChordQuality::ThirteenthFlat9,
+        ChordQuality::ThirteenthSharp11,
+        ChordQuality::ThirteenthSuspended4,
+        ChordQuality::SixthNinth,
+        ChordQuality::MinorSixthNinth,
+        ChordQuality::MinorNinth,
+        ChordQuality::MinorEleventh,
+        ChordQuality::MinorFlat6,
+        ChordQuality::Major7Sharp11,
+        ChordQuality::Major7Sharp5,
+        ChordQuality::Major9,
+        ChordQuality::MinorMajor9,
+        ChordQuality::Minor7Flat9,
+        ChordQuality::Add9,
+        ChordQuality::MinorAdd9,
+        ChordQuality::Dominant7Flat9Suspended4,
+        ChordQuality::Dominant7Flat5Sharp9,
+        ChordQuality::Dominant7Sharp9Sharp11,
+        ChordQuality::MajorNinthSharp11,
+        ChordQuality::NinthFlat5,
+        ChordQuality::MajorThirteenth,
+        ChordQuality::Dominant7Flat9Sharp9,
+        ChordQuality::Dominant7Flat13Suspended4,
+        ChordQuality::ThirteenthSharp9,
+        ChordQuality::MinorAugmented,
     ];
 
     /// The symbol after the root, as [`Display`] writes it.
@@ -122,6 +195,42 @@ impl ChordQuality {
             ChordQuality::Dominant7Flat5 => "7b5",
             ChordQuality::Thirteenth => "13",
             ChordQuality::Eleventh => "11",
+            ChordQuality::Dominant7Sharp9Sharp5 => "7#9#5",
+            ChordQuality::Dominant7Flat9Sharp5 => "7b9#5",
+            ChordQuality::Dominant7Flat5Flat9 => "7b5b9",
+            ChordQuality::Dominant7Sharp11 => "7#11",
+            ChordQuality::Dominant7Flat13 => "7b13",
+            ChordQuality::Dominant7Flat9Flat13 => "7b9b13",
+            ChordQuality::Dominant7Flat9Sharp11 => "7b9#11",
+            ChordQuality::Dominant7Alt => "7alt",
+            ChordQuality::NinthSharp11 => "9#11",
+            ChordQuality::NinthSharp5 => "9#5",
+            ChordQuality::NinthSuspended4 => "9sus4",
+            ChordQuality::ThirteenthFlat9 => "13b9",
+            ChordQuality::ThirteenthSharp11 => "13#11",
+            ChordQuality::ThirteenthSuspended4 => "13sus4",
+            ChordQuality::SixthNinth => "69",
+            ChordQuality::MinorSixthNinth => "m69",
+            ChordQuality::MinorNinth => "m9",
+            ChordQuality::MinorEleventh => "m11",
+            ChordQuality::MinorFlat6 => "mb6",
+            ChordQuality::Major7Sharp11 => "maj7#11",
+            ChordQuality::Major7Sharp5 => "maj7#5",
+            ChordQuality::Major9 => "maj9",
+            ChordQuality::MinorMajor9 => "mmaj9",
+            ChordQuality::Minor7Flat9 => "m7b9",
+            ChordQuality::Add9 => "add9",
+            ChordQuality::MinorAdd9 => "madd9",
+            ChordQuality::Dominant7Flat9Suspended4 => "7b9sus4",
+            ChordQuality::Dominant7Flat5Sharp9 => "7b5#9",
+            ChordQuality::Dominant7Sharp9Sharp11 => "7#9#11",
+            ChordQuality::MajorNinthSharp11 => "maj9#11",
+            ChordQuality::NinthFlat5 => "9b5",
+            ChordQuality::MajorThirteenth => "maj13",
+            ChordQuality::Dominant7Flat9Sharp9 => "7b9#9",
+            ChordQuality::Dominant7Flat13Suspended4 => "7b13sus4",
+            ChordQuality::ThirteenthSharp9 => "13#9",
+            ChordQuality::MinorAugmented => "m+",
         }
     }
 
@@ -131,13 +240,15 @@ impl ChordQuality {
         match self {
             ChordQuality::Major => &[0, 4, 7],
             ChordQuality::Minor => &[0, 3, 7],
-            ChordQuality::Dominant7
-            | ChordQuality::Dominant7Flat9
-            | ChordQuality::Dominant7Sharp9
-            | ChordQuality::Dominant7Sharp5
-            | ChordQuality::Dominant7Flat5
-            | ChordQuality::Thirteenth
-            | ChordQuality::Eleventh => &[0, 4, 7, 10],
+            ChordQuality::Dominant7 => &[0, 4, 7, 10],
+            ChordQuality::Dominant7Flat9 => &[0, 4, 7, 10, 13],
+            ChordQuality::Dominant7Sharp9 => &[0, 4, 7, 10, 15],
+            ChordQuality::Dominant7Sharp5 => &[0, 4, 8, 10],
+            ChordQuality::Dominant7Flat5 => &[0, 4, 6, 10],
+            // No third: the 3 and the 11 sit a semitone apart.
+            ChordQuality::Eleventh => &[0, 7, 10, 14, 17],
+            // The 11 is left out, as in the usual thirteenth voicing.
+            ChordQuality::Thirteenth => &[0, 4, 7, 10, 14, 21],
             ChordQuality::Major7 => &[0, 4, 7, 11],
             ChordQuality::Minor7 => &[0, 3, 7, 10],
             ChordQuality::Sixth => &[0, 4, 7, 9],
@@ -151,6 +262,43 @@ impl ChordQuality {
             ChordQuality::Dominant7Suspended4 => &[0, 5, 7, 10],
             ChordQuality::HalfDiminished => &[0, 3, 6, 10],
             ChordQuality::MinorMajor7 => &[0, 3, 7, 11],
+            ChordQuality::Dominant7Sharp9Sharp5 => &[0, 4, 8, 10, 15],
+            ChordQuality::Dominant7Flat9Sharp5 => &[0, 4, 8, 10, 13],
+            ChordQuality::Dominant7Flat5Flat9 => &[0, 4, 6, 10, 13],
+            ChordQuality::Dominant7Sharp11 => &[0, 4, 7, 10, 18],
+            ChordQuality::Dominant7Flat13 => &[0, 4, 7, 10, 20],
+            ChordQuality::Dominant7Flat9Flat13 => &[0, 4, 7, 10, 13, 20],
+            ChordQuality::Dominant7Flat9Sharp11 => &[0, 4, 7, 10, 13, 18],
+            // The 5 is left out: the altered tones are the 3, the b7 and the tensions.
+            ChordQuality::Dominant7Alt => &[0, 4, 10, 15, 20],
+            ChordQuality::NinthSharp11 => &[0, 4, 7, 10, 14, 18],
+            ChordQuality::NinthSharp5 => &[0, 4, 8, 10, 14],
+            ChordQuality::NinthSuspended4 => &[0, 5, 7, 10, 14],
+            ChordQuality::ThirteenthFlat9 => &[0, 4, 7, 10, 13, 21],
+            ChordQuality::ThirteenthSharp11 => &[0, 4, 7, 10, 14, 18, 21],
+            ChordQuality::ThirteenthSuspended4 => &[0, 5, 7, 10, 14, 21],
+            ChordQuality::SixthNinth => &[0, 4, 7, 9, 14],
+            ChordQuality::MinorSixthNinth => &[0, 3, 7, 9, 14],
+            ChordQuality::MinorNinth => &[0, 3, 7, 10, 14],
+            ChordQuality::MinorEleventh => &[0, 3, 7, 10, 14, 17],
+            ChordQuality::MinorFlat6 => &[0, 3, 7, 8],
+            ChordQuality::Major7Sharp11 => &[0, 4, 7, 11, 18],
+            ChordQuality::Major7Sharp5 => &[0, 4, 8, 11],
+            ChordQuality::Major9 => &[0, 4, 7, 11, 14],
+            ChordQuality::MinorMajor9 => &[0, 3, 7, 11, 14],
+            ChordQuality::Minor7Flat9 => &[0, 3, 7, 10, 13],
+            ChordQuality::Add9 => &[0, 4, 7, 14],
+            ChordQuality::MinorAdd9 => &[0, 3, 7, 14],
+            ChordQuality::Dominant7Flat9Suspended4 => &[0, 5, 7, 10, 13],
+            ChordQuality::Dominant7Flat5Sharp9 => &[0, 4, 6, 10, 15],
+            ChordQuality::Dominant7Sharp9Sharp11 => &[0, 4, 7, 10, 15, 18],
+            ChordQuality::MajorNinthSharp11 => &[0, 4, 7, 11, 14, 18],
+            ChordQuality::NinthFlat5 => &[0, 4, 6, 10, 14],
+            ChordQuality::MajorThirteenth => &[0, 4, 7, 11, 14, 21],
+            ChordQuality::Dominant7Flat9Sharp9 => &[0, 4, 7, 10, 13, 15],
+            ChordQuality::Dominant7Flat13Suspended4 => &[0, 5, 7, 10, 20],
+            ChordQuality::ThirteenthSharp9 => &[0, 4, 7, 10, 15, 21],
+            ChordQuality::MinorAugmented => &[0, 3, 8],
         }
     }
 
@@ -169,6 +317,17 @@ impl ChordQuality {
             "7(b9)" => Some(ChordQuality::Dominant7Flat9),
             "7(#9)" => Some(ChordQuality::Dominant7Sharp9),
             "7(b5)" => Some(ChordQuality::Dominant7Flat5),
+            // Sus names as iReal writes them, and the spellings of the
+            // same notes: `7#5#9` is `7#9#5`, `7#9b13` is `7alt`.
+            "sus" => Some(ChordQuality::Suspended4),
+            "7sus" => Some(ChordQuality::Dominant7Suspended4),
+            "9sus" => Some(ChordQuality::NinthSuspended4),
+            "13sus" => Some(ChordQuality::ThirteenthSuspended4),
+            "7#5#9" => Some(ChordQuality::Dominant7Sharp9Sharp5),
+            "7#9b13" => Some(ChordQuality::Dominant7Alt),
+            "7b9sus" => Some(ChordQuality::Dominant7Flat9Suspended4),
+            "7b13sus" => Some(ChordQuality::Dominant7Flat13Suspended4),
+            "Δ7" | "Δ" => Some(ChordQuality::Major7),
             _ => None,
         }
     }
@@ -476,9 +635,101 @@ mod tests {
     }
 
     #[test]
-    fn sounding_qualities_use_their_seventh_chord() {
-        assert_eq!(chord("G7b9").pitch_classes(), chord("G7").pitch_classes());
-        assert_eq!(chord("G13").pitch_classes(), chord("G7").pitch_classes());
+    fn dominant_qualities_sound_their_tensions() {
+        // The tones as pitch classes, sorted: G = 7, B = 11, D = 2, F = 5,
+        // G# = 8 (b9), A# = 10 (#9), D# = 3 (#5 or b13), C# = 1 (b5),
+        // A = 9 (9), C = 0 (11), E = 4 (13).
+        let tones = |text: &str| {
+            let mut tones = chord(text).pitch_classes();
+            tones.sort_unstable();
+            tones
+        };
+        assert_eq!(tones("G7"), vec![2, 5, 7, 11]);
+        assert_eq!(tones("G7b9"), vec![2, 5, 7, 8, 11]);
+        assert_eq!(tones("G7#9"), vec![2, 5, 7, 10, 11]);
+        assert_eq!(tones("G7#5"), vec![3, 5, 7, 11]);
+        assert_eq!(tones("G7b5"), vec![1, 5, 7, 11]);
+        assert_eq!(tones("G11"), vec![0, 2, 5, 7, 9]);
+        assert_eq!(tones("G13"), vec![2, 4, 5, 7, 9, 11]);
+    }
+
+    #[test]
+    fn altered_dominant_is_one_3_b7_sharp9_flat13() {
+        // C (root), E (3), Bb (b7), Eb (#9), Ab (b13).
+        let mut tones = chord("C7alt").pitch_classes();
+        tones.sort_unstable();
+        assert_eq!(tones, vec![0, 3, 4, 8, 10]);
+    }
+
+    #[test]
+    fn the_standard_remaining_qualities_sound_their_tones() {
+        let tones = |text: &str| {
+            let mut tones = chord(text).pitch_classes();
+            tones.sort_unstable();
+            tones
+        };
+        // C = 0: maj9#11 = 1 3 5 7 9 #11; 9b5 = 1 3 b5 b7 9; maj13 = 1 3 5 7 9 13.
+        assert_eq!(tones("Cmaj9#11"), vec![0, 2, 4, 6, 7, 11]);
+        assert_eq!(tones("C9b5"), vec![0, 2, 4, 6, 10]);
+        assert_eq!(tones("Cmaj13"), vec![0, 2, 4, 7, 9, 11]);
+        // 7b9#9 = 1 3 5 b7 b9 #9; 7b13sus4 = 1 4 5 b7 b13; 13#9 = 1 3 5 b7 #9 13.
+        assert_eq!(tones("C7b9#9"), vec![0, 1, 3, 4, 7, 10]);
+        assert_eq!(tones("C7b13sus4"), vec![0, 5, 7, 8, 10]);
+        assert_eq!(tones("C13#9"), vec![0, 3, 4, 7, 9, 10]);
+        // m+ = 1 b3 #5: the minor chord with its fifth raised.
+        assert_eq!(tones("Cm+"), vec![0, 3, 8]);
+    }
+
+    #[test]
+    fn every_quality_sounds_each_tone_once() {
+        for quality in ChordQuality::ALL {
+            let pitches = Chord { root: 0, quality, bass: None }.pitch_classes();
+            let mut distinct = pitches.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            assert_eq!(distinct.len(), pitches.len(), "{quality:?}: {pitches:?}");
+        }
+    }
+
+    #[test]
+    fn every_symbol_names_one_quality() {
+        for (i, a) in ChordQuality::ALL.iter().enumerate() {
+            for b in &ChordQuality::ALL[i + 1..] {
+                assert_ne!(a.symbol(), b.symbol(), "{a:?} and {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_new_qualities_parse_their_canonical_symbols() {
+        for symbol in [
+            "7#9#5", "7b9#5", "7b5b9", "7#11", "7b13", "7b9b13", "7b9#11", "7alt", "9#11", "9#5",
+            "9sus4", "13b9", "13#11", "13sus4", "69", "m69", "m9", "m11", "mb6", "maj7#11",
+            "maj7#5", "maj9", "mmaj9", "m7b9", "add9", "madd9", "7b9sus4", "7b5#9", "7#9#11",
+            "maj9#11", "9b5", "maj13", "7b9#9", "7b13sus4", "13#9", "m+",
+        ] {
+            assert_eq!(chord(&format!("G{symbol}")).to_string(), format!("G{symbol}"));
+        }
+    }
+
+    #[test]
+    fn the_aliases_name_the_same_chords_as_their_canonical_symbols() {
+        let pairs = [
+            ("Csus", "Csus4"),
+            ("C7sus", "C7sus4"),
+            ("C9sus", "C9sus4"),
+            ("C13sus", "C13sus4"),
+            ("C7b9sus", "C7b9sus4"),
+            ("C7b13sus", "C7b13sus4"),
+            ("C7#5#9", "C7#9#5"),
+            ("C7#9b13", "C7alt"),
+            ("CΔ7", "Cmaj7"),
+            ("CΔ", "Cmaj7"),
+        ];
+        for (alias, canonical) in pairs {
+            assert_eq!(chord(alias), chord(canonical), "{alias}");
+            assert_eq!(chord(alias).to_string(), chord(canonical).to_string(), "{alias}");
+        }
     }
 
     #[test]
