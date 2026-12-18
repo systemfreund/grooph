@@ -744,8 +744,7 @@ impl Grooph {
     /// Open the BPM picker for bar `idx`'s tempo change (the bar menu's
     /// *Tempo change…*, a tap on the bar's mark): a new undo step.
     pub(crate) fn open_bar_tempo(&mut self, idx: MeasureIdx) {
-        self.ui.dialogs.tempo_edit = None;
-        self.ui.dialogs.picker = Some(Picker::BarTempo(idx));
+        self.ui.dialogs.open(Picker::BarTempo(idx));
     }
 
     /// Write `bpm` to `target` of the score tab's score (`None` removes a

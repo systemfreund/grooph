@@ -874,8 +874,8 @@ impl Grooph {
                         });
                 });
             });
-        if picked.is_some() {
-            self.ui.dialogs.picker = picked;
+        if let Some(picker) = picked {
+            self.ui.dialogs.open(picker);
         }
     }
 
@@ -1358,8 +1358,8 @@ impl Grooph {
                 picked = Some(picker);
             }
         }
-        if picked.is_some() {
-            self.ui.dialogs.picker = picked;
+        if let Some(picker) = picked {
+            self.ui.dialogs.open(picker);
         }
         let mut step = 0;
         let steps = [("−", -1, "Slower", tempo.left()), ("+", 1, "Faster", tempo.right())];

@@ -789,7 +789,10 @@ grooph's metronome runs inside AI chats as an
   session on every change. Each page's options sheet has a "Tempo ramp" row
   next to "Silent bars" (`Picker::TempoRamp`); "Keep the reached tempo" sets
   the tempo of the page that played (`stop_transport` with a `StopReason`): in the score tab the start tempo,
-  as an undo step on a `User` stop, without one on a `PageSwitch`, not at all on `Other`. Each page has its
+  as an undo step on a `User` stop, without one on a `PageSwitch`, not at all on `Other`. It keeps the ramp tempo last heard
+  (`heard_ramp_bpm`): that of the last bar before the first tempo change played, never one the ramp reached
+  on later bars, which play their written tempo. Every opening of a picker (`Dialogs::open`) starts a new
+  undo step for the BPM picker. Each page has its
   own tempo and ramp; the BPM cards show "BPM now" (`played_bar_bpm`) while the bar played differs.
 
 - Metronome tab (`crates/app/src/metronome_view.rs`): its own meter

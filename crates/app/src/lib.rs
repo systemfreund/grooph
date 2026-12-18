@@ -726,12 +726,34 @@ impl Grooph {
     /// included ("BPM now"). Built from [`Self::score_timing`], which is at
     /// the ramp tempo of the bar being played, so it holds for that bar only.
     pub(crate) fn played_bar_bpm(&self) -> Option<u32> {
+        let (timing, idx) = self.played_bar()?;
+        Some(timing.bpm_in_measure(idx))
+    }
+
+    /// While playing, the timing played and the bar under the heard cursor.
+    fn played_bar(&self) -> Option<(ScoreTiming, grooph_measure::MeasureIdx)> {
         if self.playback_ctl.transport_state != TransportState::Playing {
             return None;
         }
         let timing = self.score_timing();
         let tick = timing.wrap_tick(self.playback_ctl.playback.smooth_tick);
-        Some(timing.bpm_in_measure(timing.measure_at_global_tick(tick)))
+        let idx = timing.measure_at_global_tick(tick);
+        Some((timing, idx))
+    }
+
+    /// Whether the bar being played plays at the ramp's tempo: one before
+    /// the score's first tempo change (#385). Always, without changes.
+    pub(crate) fn ramp_plays_now(&self) -> bool {
+        self.played_bar().is_some_and(|(timing, idx)| timing.follows_start(idx))
+    }
+
+    /// The ramp tempo last heard while playing: the one of the bar being
+    /// played if the ramp scales it, else the last one a bar before the
+    /// first tempo change played at ([`PlaybackState::heard_ramp_bpm`]).
+    /// What "Keep the reached tempo" keeps: never a tempo not heard.
+    pub(crate) fn heard_ramp_bpm(&self) -> Option<u32> {
+        let playback = &self.playback_ctl.playback;
+        if self.ramp_plays_now() { playback.ramp_bpm } else { playback.heard_ramp_bpm }
     }
 
     pub(crate) fn current_measure(&self) -> &Measure {
@@ -1453,10 +1475,12 @@ impl Grooph {
         if self.playback_ctl.transport_state == TransportState::Stopped {
             return;
         }
+        // Asked while still playing: the bar being played.
+        let heard = self.heard_ramp_bpm();
         self.playback_ctl.transport_state = TransportState::Stopped;
         let doc = self.editor.document;
         if self.tab_playback().tempo_ramp.keep_reached
-            && let Some(bpm) = self.playback_ctl.playback.ramp_bpm
+            && let Some(bpm) = heard
             && bpm != self.page_bpm(doc)
             && self.playback_ctl.play_along.calibration.is_none()
         {
@@ -3484,6 +3508,79 @@ mod tests {
         }
     }
 
+    /// Departure from the plan, after the review: "Keep the reached tempo"
+    /// keeps the ramp tempo last heard, the one of the last bar before the
+    /// first tempo change played (`Grooph::heard_ramp_bpm`), never one the
+    /// ramp reached on later bars, which play their written tempo. The laws
+    /// stop-reason-decides-score-tempo and practice-metronome-stop-keeps-reached
+    /// over the inputs it changes: the bar being played and the tempo heard
+    /// before it.
+    #[test]
+    fn law_stop_reason_decides_score_tempo_keeping_only_a_heard_ramp_tempo() {
+        use super::StopReason;
+        use grooph_measure::notation::parse_score;
+        let mut rng = grooph_measure::generator::Rng::new(0x3850);
+        let random_bpm = |rng: &mut grooph_measure::generator::Rng| 21 + rng.below(279) as u32;
+        for _ in 0..40 {
+            let reason =
+                [StopReason::User, StopReason::PageSwitch, StopReason::Other][rng.below(3)];
+            let mut app = ramped_to_150(Tab::Score);
+            // Bars 1-2 at the start tempo 100, bars 3-4 at their written 160.
+            let mut score = parse_score("4/4 h h | h h | ♩=160 h h | h h").unwrap();
+            score.set_start_bpm(100);
+            app.editor.docs.score.score = score;
+            let reached = random_bpm(&mut rng);
+            let earlier = [None, Some(random_bpm(&mut rng))][rng.below(2)];
+            let bar = rng.below(4);
+            app.playback_ctl.playback.ramp_bpm = Some(reached);
+            app.playback_ctl.playback.heard_ramp_bpm = earlier;
+            let tick = app.score_timing().measure_start_tick(bar) as f64 + 1.0;
+            app.playback_ctl.playback.smooth_tick = tick;
+            let heard = if bar < 2 { Some(reached) } else { earlier };
+            assert_eq!(app.heard_ramp_bpm(), heard, "bar {bar}");
+            let pushed = app.editor.docs.score.history.pushed();
+            match reason {
+                StopReason::PageSwitch => app.select_tab(Tab::Practice),
+                _ => app.stop_transport(reason),
+            }
+            let kept = heard.filter(|_| reason != StopReason::Other);
+            let want = kept.unwrap_or(100);
+            let steps = u64::from(reason == StopReason::User && want != 100);
+            let doc = &app.editor.docs.score;
+            assert_eq!(doc.score.start_bpm(), want, "{reason:?} bar {bar} {heard:?}");
+            assert_eq!(doc.history.pushed(), pushed + steps, "{reason:?} bar {bar}");
+            assert_eq!(doc.score.tempo_change(2), Some(160));
+        }
+        // Practice and the metronome have no changes: every bar is heard
+        // at the ramp tempo, and every stop keeps it.
+        for tab in [Tab::Practice, Tab::Metronome] {
+            for _ in 0..10 {
+                let mut app = ramped_to_150(tab);
+                let reached = random_bpm(&mut rng);
+                app.playback_ctl.playback.ramp_bpm = Some(reached);
+                let bars = app.score_timing().measure_count();
+                let tick = app.score_timing().measure_start_tick(rng.below(bars)) as f64;
+                app.playback_ctl.playback.smooth_tick = tick;
+                assert_eq!(app.heard_ramp_bpm(), Some(reached));
+                app.stop_transport(StopReason::Other);
+                assert_eq!(app.page_bpm(app.document()), reached, "{tab:?}");
+            }
+        }
+        // The trainer notes the tempo heard on a start bar only.
+        let mut app = ramped_to_150(Tab::Score);
+        let mut score = parse_score("4/4 h h | ♩=160 h h").unwrap();
+        score.set_start_bpm(100);
+        app.editor.docs.score.score = score;
+        app.playback_ctl.playback.heard_ramp_bpm = None;
+        let second = app.score_timing().measure_start_tick(1) as f64 + 1.0;
+        app.playback_ctl.playback.smooth_tick = second;
+        app.update_metronome_trainer();
+        assert_eq!(app.playback_ctl.playback.heard_ramp_bpm, None);
+        app.playback_ctl.playback.smooth_tick = 1.0;
+        app.update_metronome_trainer();
+        assert_eq!(app.playback_ctl.playback.heard_ramp_bpm, Some(100));
+    }
+
     #[test]
     fn law_practice_metronome_stop_keeps_reached_over_every_reason() {
         use super::StopReason;
@@ -3603,6 +3700,51 @@ mod tests {
         app.pick_tempo(100);
         app.ui.dialogs.close_picker();
         assert_eq!(app.editor.docs.score.history.pushed(), pushed);
+    }
+
+    /// Departure from the plan, after the review: every opening of a picker
+    /// (`Dialogs::open`) starts a new undo step for the BPM picker, also
+    /// after a path that closed a picker with `picker = None`, which leaves
+    /// the last opening's state behind. The law one-undo-step-per-picker-opening
+    /// over the inputs it changes: openings after such a close.
+    #[test]
+    fn law_one_undo_step_per_picker_opening_after_any_close() {
+        let mut rng = grooph_measure::generator::Rng::new(0x385f);
+        let mut app = ramped_to_150(Tab::Score);
+        app.stop_transport(super::StopReason::Other);
+        for _ in 0..30 {
+            let before = app.editor.docs.score.score.start_bpm();
+            let pushed = app.editor.docs.score.history.pushed();
+            app.ui.dialogs.open(crate::pickers::Picker::Bpm);
+            // At times the stale tempo first: the value the last opening wrote.
+            let mut moves: Vec<u32> =
+                (0..rng.below(4)).map(|_| 20 + rng.below(281) as u32).collect();
+            if rng.chance(0.5) {
+                moves.insert(0, before);
+            }
+            for &bpm in &moves {
+                app.pick_tempo(bpm);
+            }
+            if rng.chance(0.5) {
+                app.ui.dialogs.close_picker();
+            } else {
+                // As `new_score`, a load or a link close it.
+                app.ui.dialogs.picker = None;
+            }
+            let changed = moves.iter().any(|&b| b != before);
+            assert_eq!(
+                app.editor.docs.score.history.pushed(),
+                pushed + u64::from(changed),
+                "{moves:?}"
+            );
+            if changed {
+                let reached = app.editor.docs.score.score.start_bpm();
+                app.undo();
+                assert_eq!(app.editor.docs.score.score.start_bpm(), before, "{moves:?}");
+                app.redo();
+                assert_eq!(app.editor.docs.score.score.start_bpm(), reached, "{moves:?}");
+            }
+        }
     }
 
     #[test]
