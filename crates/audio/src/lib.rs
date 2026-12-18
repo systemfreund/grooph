@@ -441,6 +441,10 @@ struct PlaybackState {
     is_dirty: bool,
     // Live playback cursor in global ticks across the whole score loop.
     playback_tick: f64,
+    // When the published cursor's sample plays, and the sample one block
+    // later (app clock), when the output says so; see `buffer_playout`.
+    playback_playout: Option<f64>,
+    playback_playout_seek: Option<f64>,
     // Controls whether new tones are triggered and cursor advances
     playing_state: PlayerState,
     // Bar being played; `None` before the score starts (stopped, count-in).
@@ -541,6 +545,8 @@ impl Audio {
             params,
             is_dirty: false,
             playback_tick: 0.0,
+            playback_playout: None,
+            playback_playout_seek: None,
             playing_state: PlayerState::Stopped,
             bar: None,
             shift: 0.0,
@@ -754,6 +760,10 @@ impl Audio {
         // it reads the start, as the audio thread will publish.
         shared_state.playback_tick =
             if playing { (shared_state.playback_tick - self.pending_shift).max(0.0) } else { 0.0 };
+        // The tick moved, so its playout time is no longer the one it had:
+        // until the audio thread publishes the pair again, there is none.
+        shared_state.playback_playout = None;
+        shared_state.playback_playout_seek = None;
         shared_state.is_dirty = true;
         debug!("Shared state changed: {:?}", shared_state);
         drop(shared_state);
@@ -930,6 +940,38 @@ impl Audio {
         try_lock(&self.shared_state)
             .map(|state| (state.playback_tick, state.params.plan.timing.total_loop_ticks()))
     }
+
+    /// The published cursor with the app-clock times its sample plays, read
+    /// together so that the tick and its times are from the same block.
+    pub fn playback_timed(&self) -> Option<TimedPosition> {
+        try_lock(&self.shared_state).map(|state| TimedPosition {
+            tick: state.playback_tick,
+            loop_ticks: state.params.plan.timing.total_loop_ticks(),
+            playout: state.playback_playout,
+            playout_seek: state.playback_playout_seek,
+        })
+    }
+}
+
+/// Blocks (of 1024 samples) after the published cursor's sample at which a
+/// seek takes effect. Measured on the device: a seek aimed one block after it
+/// put the first click after a Continue 18 ms late.
+pub const SEEK_BLOCKS: u64 = 2;
+
+/// The published cursor and the app-clock times at which it plays (see
+/// [`Audio::playback_timed`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimedPosition {
+    /// The cursor, in global ticks across the score loop.
+    pub tick: f64,
+    /// The loop's length in ticks.
+    pub loop_ticks: u64,
+    /// When the cursor's sample plays; `None` where the output gives no playout times.
+    pub playout: Option<f64>,
+    /// When a seek made now takes effect: two blocks (see [`SEEK_BLOCKS`]) after
+    /// the published sample, as the audio applies a seek at a block start
+    /// one block after the frame that asks for it.
+    pub playout_seek: Option<f64>,
 }
 
 /// Notices an output that stopped asking for samples.
@@ -1161,6 +1203,11 @@ impl MetronomeSource {
             } else {
                 0.0
             };
+            // The sample about to render is the one the cursor is for: its
+            // playout time, and the next block's, when the output gives them.
+            let now_sample = self.samples_processed as u64;
+            shared_state.playback_playout = self.playout_at(now_sample);
+            shared_state.playback_playout_seek = self.playout_at(now_sample + SEEK_BLOCKS * 1024);
             shared_state.bar = bar;
 
             trace!("Updating shared state. playback_tick={:?}", shared_state.playback_tick);
@@ -1439,13 +1486,17 @@ impl MetronomeSource {
     /// the buffer has one, else a plain anchor the pump times by its read.
     fn push_anchor(&self) {
         let sample = self.samples_processed as u64;
-        match self.playout {
-            Some((base, time)) if sample >= base => {
-                let at = time + (sample - base) as f64 / self.sample_rate as f64;
-                self.midi_ring.push_playout(sample, at);
-            }
-            _ => self.midi_ring.push(midi_out::anchor_record(sample)),
+        match self.playout_at(sample) {
+            Some(at) => self.midi_ring.push_playout(sample, at),
+            None => self.midi_ring.push(midi_out::anchor_record(sample)),
         }
+    }
+
+    /// When sample `sample` plays on the app clock, once the output has said
+    /// when its buffer plays (natively; `None` before, and on the web).
+    fn playout_at(&self, sample: u64) -> Option<f64> {
+        let (base, time) = self.playout?;
+        (sample >= base).then(|| time + (sample - base) as f64 / self.sample_rate as f64)
     }
 }
 
