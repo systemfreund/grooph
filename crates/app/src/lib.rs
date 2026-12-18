@@ -504,6 +504,7 @@ impl App for Grooph {
             self.playback_ctl.audio = grooph_audio::Audio::new(self.tab_playback().bpm);
             // A new engine has no chord sink yet: `sync_chord_midi` gives it one.
             self.playback_ctl.midi.output_applied = None;
+            self.playback_ctl.midi.drum_applied = None;
             if let Some(audio) = &mut self.playback_ctl.audio {
                 audio.set_seed(crate::platform::random_seed());
             }
@@ -542,6 +543,7 @@ impl App for Grooph {
             #[cfg(target_arch = "wasm32")]
             if audio_state == PlayerState::Playing
                 && self.playback_ctl.midi.output_applied.is_some()
+                && (self.midi_out_connected() || self.drum_midi_out_connected())
             {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
             }
@@ -1610,6 +1612,7 @@ impl Grooph {
                     drum_output_error: None,
                     output_ports: Vec::new(),
                     output_applied: None,
+                    drum_applied: None,
                     output_pending: midi_out_pending,
                     output_error: None,
                 },

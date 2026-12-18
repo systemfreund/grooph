@@ -36,8 +36,8 @@ use crate::sounds::Level;
 use grooph_clock::now_seconds;
 use grooph_measure::{Instrument, Technique};
 use grooph_midi::TimedMidiSink;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
@@ -311,6 +311,9 @@ pub(crate) struct ChordMidiPump {
     drums: Option<DrumNotes>,
     /// The sink of the drum port, when it is not the chords' (see [`DrumMidi`]).
     drum_sink: Option<Box<dyn TimedMidiSink>>,
+    /// A new drum setting from the app, taken at the next drain (see
+    /// [`ChordMidi::set_drums`]).
+    drum_update: DrumUpdate,
     /// The records of the drain in progress, kept to reuse the buffer.
     batch: Vec<u64>,
 }
@@ -354,6 +357,7 @@ impl ChordMidiPump {
             sounding: [false; 128],
             drums: None,
             drum_sink: None,
+            drum_update: Arc::default(),
             batch: Vec::with_capacity(CAPACITY),
         }
     }
@@ -362,6 +366,7 @@ impl ChordMidiPump {
     /// Records are handled in the order they were written, so each note is
     /// timed by the anchor before it.
     pub(crate) fn drain(&mut self, now: f64) {
+        self.take_drum_update();
         if self.ring.silence.swap(false, Ordering::Relaxed) {
             self.silence(now);
         }
@@ -424,6 +429,31 @@ impl ChordMidiPump {
     /// The app-clock time of `sample` by `anchor`, with the trim.
     fn time_of(anchor: Anchor, sample: u64, rate: f64, trim: f64) -> f64 {
         anchor.time + (sample as f64 - anchor.sample as f64) / rate + anchor.lead + trim
+    }
+
+    /// Takes a drum setting the app left for the pump, if it is free to read.
+    /// It is applied at this drain: the chord notes are not touched.
+    fn take_drum_update(&mut self) {
+        let update = {
+            let Ok(mut slot) = self.drum_update.try_lock() else { return };
+            slot.take()
+        };
+        if let Some(drums) = update {
+            self.apply_drums(drums);
+        }
+    }
+
+    /// Makes `drums` the drum setting. The notes still sounding on the drum
+    /// channel of the old setting's port end first.
+    fn apply_drums(&mut self, drums: Option<DrumMidi>) {
+        if let Some(old) = self.drums.take() {
+            drum_target(&mut self.drum_sink, &mut self.sink).all_notes_off(old.channel);
+        }
+        self.drum_sink = None;
+        if let Some(drums) = drums {
+            self.drums = Some(drums.notes);
+            self.drum_sink = drums.own_port;
+        }
     }
 
     /// Sends a drum hit of `kind` on the drum slot `slot` at `at`, with its
@@ -491,6 +521,15 @@ enum Driver {
 pub(crate) struct ChordMidi {
     ring: Arc<MidiRing>,
     driver: Driver,
+    /// The pump's drum setting (see [`ChordMidi::set_drums`]).
+    drum_update: DrumUpdate,
+}
+
+/// A drum setting for the pump: `Some(setting)` once set, taken by the pump.
+type DrumUpdate = Arc<Mutex<Option<Option<DrumMidi>>>>;
+
+fn lock_update(update: &DrumUpdate) -> MutexGuard<'_, Option<Option<DrumMidi>>> {
+    update.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl ChordMidi {
@@ -505,12 +544,16 @@ impl ChordMidi {
         threaded: bool,
     ) -> Self {
         let mut pump = ChordMidiPump::new(Arc::clone(&ring), sink, channel, velocity);
-        if let Some(drums) = drums {
-            pump.drums = Some(drums.notes);
-            pump.drum_sink = drums.own_port;
-        }
+        pump.apply_drums(drums);
+        let drum_update = Arc::clone(&pump.drum_update);
         let driver = if threaded { spawn(pump) } else { Driver::Frame(Box::new(pump)) };
-        Self { ring, driver }
+        Self { ring, driver, drum_update }
+    }
+
+    /// Sets the drum setting (None: no drum MIDI) at the pump's next drain.
+    /// The chord notes are not restarted.
+    pub(crate) fn set_drums(&self, drums: Option<DrumMidi>) {
+        *lock_update(&self.drum_update) = Some(drums);
     }
 
     /// Ask the pump to silence the notes it sounds, at its next drain.
@@ -1670,5 +1713,75 @@ mod tests {
         assert!(channels(&drum_log).iter().all(|&c| c == 9), "{drum_log:?}");
         // A kick on each beat: 0, 0.6, 1.2, 1.8 and 2.4 s.
         assert_eq!(drum_events(&drum_log).iter().filter(|e| e.1).count(), 5);
+    }
+
+    #[test]
+    fn switching_the_drums_leaves_the_chord_notes_and_ends_the_old_drum_channel() {
+        // A chord starts, the drums switch from port A to port B, the chord
+        // ends after. The chords are sent through the switch unchanged.
+        let ring = Arc::new(MidiRing::new());
+        ring.set_rate(1000);
+        let chords = Arc::new(Mutex::new(Vec::new()));
+        let drums_a = Arc::new(Mutex::new(Vec::new()));
+        let drums_b = Arc::new(Mutex::new(Vec::new()));
+        let own = |log: &Arc<Mutex<Vec<Sent>>>| DrumMidi {
+            notes: kit_notes(),
+            own_port: Some(Box::new(Fake(log.clone()))),
+        };
+        let mut chord_midi = ChordMidi::new(
+            Arc::clone(&ring),
+            Box::new(Fake(chords.clone())),
+            0,
+            100,
+            Some(own(&drums_a)),
+            false,
+        );
+        ring.push(anchor_record(0));
+        ring.push(note_record(true, 60, 100));
+        ring.push(drum_record(Level::Normal, Instrument::Kick, Technique::Normal, 100));
+        chord_midi.drain(10.0);
+        chord_midi.set_drums(Some(own(&drums_b)));
+        ring.push(note_record(false, 60, 2000));
+        ring.push(drum_record(Level::Normal, Instrument::Snare, Technique::Normal, 2100));
+        chord_midi.drain(12.0);
+        let chord_log = chords.lock().unwrap();
+        let (a, b) = (drums_a.lock().unwrap(), drums_b.lock().unwrap());
+        // The chord's note-on, then its note-off after the switch: no turn-off
+        // of the chord channel in between.
+        assert_eq!(channels(&chord_log), [0, 0], "{chord_log:?}");
+        assert!(matches!(&chord_log[1], Sent::At(_, b) if b[..2] == [0x80, 60]));
+        // Port A: the kick, then its channel turned off when the setting changed.
+        assert!(a.contains(&Sent::AllOff(9)), "{a:?}");
+        assert_eq!(drum_events(&a).iter().filter(|e| e.1).count(), 1, "{a:?}");
+        // Port B: the snare only.
+        assert_eq!(drum_events(&b).len(), 2, "{b:?}");
+        assert!(drum_events(&b).iter().all(|e| e.2 == 38), "{b:?}");
+    }
+
+    #[test]
+    fn switching_the_drums_off_sends_no_more_drum_hits() {
+        let ring = Arc::new(MidiRing::new());
+        ring.set_rate(1000);
+        let chords = Arc::new(Mutex::new(Vec::new()));
+        let mut chord_midi = ChordMidi::new(
+            Arc::clone(&ring),
+            Box::new(Fake(chords.clone())),
+            0,
+            100,
+            Some(DrumMidi { notes: kit_notes(), own_port: None }),
+            false,
+        );
+        chord_midi.set_drums(None);
+        ring.push(anchor_record(0));
+        ring.push(drum_record(Level::Normal, Instrument::Kick, Technique::Normal, 100));
+        chord_midi.drain(10.0);
+        assert!(drum_events(&chords.lock().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn drum_midi_needs_chord_midi_to_be_switched_on() {
+        let mut audio = Audio::new(BPM).unwrap();
+        audio.set_drum_midi(Some(DrumMidi { notes: kit_notes(), own_port: None }));
+        assert!(!audio.shared_state.lock().unwrap().drum_midi_on);
     }
 }

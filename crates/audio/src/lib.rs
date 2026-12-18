@@ -816,6 +816,19 @@ impl Audio {
         shared.is_dirty = true;
     }
 
+    /// Sets the drum MIDI while the chord MIDI plays (None: no drum MIDI).
+    /// Only the drums change: the chord notes keep sounding. With no chord
+    /// MIDI there is nothing to send the drums by, so this does nothing.
+    pub fn set_drum_midi(&mut self, drums: Option<DrumMidi>) {
+        let on = drums.is_some() && self.chord_midi.is_some();
+        if let Some(chord_midi) = &self.chord_midi {
+            chord_midi.set_drums(drums);
+        }
+        let mut shared = lock(&self.shared_state);
+        shared.drum_midi_on = on;
+        shared.is_dirty = true;
+    }
+
     /// A correction (s) added to every chord MIDI time, for a synth that
     /// sounds later or earlier than the output says. Defaults to 0: the native
     /// output times its notes by when its buffer plays.

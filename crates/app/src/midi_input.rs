@@ -4,6 +4,7 @@
 
 use crate::Grooph;
 use crate::drum_map::device_key;
+use crate::midi_out::echoes_hits;
 use crate::pickers::{ROW_HEIGHT, choice_grid, dialog_scroll_height, wide_button};
 use crate::shell::value_row;
 use eframe::egui;
@@ -64,6 +65,14 @@ impl Grooph {
             "Play along on an e-drum kit, a pad or a keyboard to see how early or late you are.",
         );
         ui.add_space(8.0);
+        if echoes_hits(self.connected_midi_port(), &self.connected_output_names()) {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "If the device echoes incoming notes (soft thru), they count as played hits. \
+                 Turn off thru on the device.",
+            );
+            ui.add_space(8.0);
+        }
         let midi = &self.playback_ctl.midi;
         let Some(input) = midi.input.as_ref() else {
             ui.label("MIDI input is not available here.");

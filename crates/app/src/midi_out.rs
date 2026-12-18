@@ -11,7 +11,7 @@ use grooph_midi::{MidiOutPort, MidiOutput, TimedMidiSink};
 use log::warn;
 
 use crate::Grooph;
-use crate::drum_map::{DrumMapEntry, map_for};
+use crate::drum_map::{DrumMapEntry, device_key, map_for};
 use crate::settings::MidiOutSettings;
 
 /// The output the app and the audio's chord sink share.
@@ -36,29 +36,55 @@ impl<T: TimedMidiSink> TimedMidiSink for Shared<T> {
     }
 }
 
-/// What the audio's sink is set to: the chord channel and velocity as sent
-/// (channel 0 to 15), the drum notes when the drum score goes out, and
-/// whether the drum notes have a port of their own. Compared to decide
-/// whether the sink changes; the ports themselves are not part of it.
-pub(crate) type SinkSetting = (u8, u8, Option<DrumNotes>, bool);
+/// The drum setting: the drum notes, and whether they have a port of their
+/// own. `None` while the drum score is off. Compared to decide whether the
+/// audio's drum setting changes; the ports themselves are not part of it.
+pub(crate) type DrumKey = (DrumNotes, bool);
 
-/// What the audio's sink should be while a port is connected, `None`
-/// otherwise. The drum notes are those of `drum_map`, the MIDI input's map.
-pub(crate) fn sink_setting(
-    connected: bool,
-    settings: &MidiOutSettings,
-    drum_map: &[DrumMapEntry],
-) -> Option<SinkSetting> {
-    connected.then(|| {
-        let (channel, velocity) = settings.wire_channel_and_velocity();
-        let drums = settings.drum_score.then(|| {
-            DrumNotes::new(
-                settings.wire_drum_channel(),
-                drum_map.iter().map(|e| (e.instrument, e.technique, e.note)),
-            )
-        });
-        (channel, velocity, drums, settings.drum_port.is_some())
+/// The drum setting for `settings` and the drum map of the MIDI input.
+pub(crate) fn drum_key(settings: &MidiOutSettings, drum_map: &[DrumMapEntry]) -> Option<DrumKey> {
+    settings.drum_score.then(|| {
+        let notes = DrumNotes::new(
+            settings.wire_drum_channel(),
+            drum_map.iter().map(|e| (e.instrument, e.technique, e.note)),
+        );
+        (notes, settings.drum_port.is_some())
     })
+}
+
+/// What the audio's MIDI must be told: a new chord sink (which restarts the
+/// chord notes), only the drum setting, or nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SinkChange {
+    Nothing,
+    Drums,
+    Chords,
+}
+
+/// The change to make, given what the audio has (`applied_*`) and what the
+/// settings want (`chord`, `drum`).
+pub(crate) fn sink_change(
+    chord: Option<(u8, u8)>,
+    applied_chord: Option<(u8, u8)>,
+    drum: &Option<DrumKey>,
+    applied_drum: &Option<DrumKey>,
+) -> SinkChange {
+    if chord != applied_chord {
+        SinkChange::Chords
+    } else if drum != applied_drum {
+        SinkChange::Drums
+    } else {
+        SinkChange::Nothing
+    }
+}
+
+/// Whether the MIDI input is a device one of the outputs is too: such a
+/// device may send back the notes it is sent (soft thru), which then count
+/// as played hits. Compared by device, not by port (see `device_key`).
+pub(crate) fn echoes_hits(input: Option<&str>, outputs: &[String]) -> bool {
+    let Some(input) = input else { return false };
+    let key = device_key(input);
+    outputs.iter().any(|output| device_key(output) == key)
 }
 
 /// The port the saved drum port name is listed as, if it is listed.
@@ -166,33 +192,68 @@ impl Grooph {
         }
     }
 
-    /// Gives `audio` the chord sink for the connected port, its drum port's
-    /// sink, and its trim. The sink is only changed when its channels,
-    /// velocity, drum notes or drum routing change or the connection does: a
-    /// new sink restarts the chord notes. A drum port that is gone sends
-    /// nothing, and the chords keep their port.
+    /// The drum setting the audio gets, with the drum port's sink when the
+    /// drum notes have a port of their own.
+    fn drum_midi(&self, key: Option<DrumKey>) -> Option<DrumMidi> {
+        let (notes, own) = key?;
+        let own_port = match (own, self.drum_midi_out().cloned()) {
+            (true, Some(drum)) => Some(Box::new(Shared(drum)) as Box<dyn TimedMidiSink>),
+            _ => None,
+        };
+        Some(DrumMidi { notes, own_port })
+    }
+
+    /// The names of the connected outputs: the chords' port, and the drum
+    /// notes' port when they have one (see [`echoes_hits`]).
+    pub(crate) fn connected_output_names(&self) -> Vec<String> {
+        let settings = &self.playback_ctl.devices.midi_out;
+        let mut names = Vec::new();
+        if self.midi_out_connected()
+            && let Some(id) = settings.port_id.as_deref()
+            && let Some(port) = self.playback_ctl.midi.output_ports.iter().find(|p| p.id == id)
+        {
+            names.push(port.name.clone());
+        }
+        if self.drum_midi_out_connected()
+            && let Some(name) = settings.drum_port.clone()
+        {
+            names.push(name);
+        }
+        names
+    }
+
+    /// Gives `audio` the chord sink and the drum setting. The chord sink is
+    /// set while a chord output exists, connected or not: a port that is
+    /// gone sends nothing, and the drums keep theirs. A chord sink is only
+    /// set anew when its channel or velocity changes (a new sink restarts the
+    /// chord notes); the drum setting changes without touching them.
     pub(crate) fn sync_chord_midi(&mut self, audio: &mut Audio) {
         let settings = self.playback_ctl.devices.midi_out.clone();
         audio.set_midi_trim(settings.latency_s());
         let map = map_for(&self.playback_ctl.devices.drum_maps, self.connected_midi_port());
-        let wanted = sink_setting(self.midi_out_connected(), &settings, map);
-        if wanted == self.playback_ctl.midi.output_applied {
-            return;
-        }
-        match (wanted, self.midi_out().cloned()) {
-            (Some((channel, velocity, drums, own_port)), Some(output)) => {
-                let drums = drums.map(|notes| DrumMidi {
-                    notes,
-                    own_port: match (own_port, self.drum_midi_out().cloned()) {
-                        (true, Some(drum)) => Some(Box::new(Shared(drum)) as _),
-                        _ => None,
-                    },
-                });
-                audio.set_chord_midi(Some(Box::new(Shared(output))), channel, velocity, drums);
+        let drum = drum_key(&settings, map);
+        let chord = self.midi_out().is_some().then(|| settings.wire_channel_and_velocity());
+        let midi = &self.playback_ctl.midi;
+        match sink_change(chord, midi.output_applied, &drum, &midi.drum_applied) {
+            SinkChange::Nothing => {}
+            SinkChange::Drums => {
+                audio.set_drum_midi(self.drum_midi(drum));
+                self.playback_ctl.midi.drum_applied = drum;
             }
-            _ => audio.set_chord_midi(None, 0, 1, None),
+            SinkChange::Chords => {
+                match (chord, self.midi_out().cloned()) {
+                    (Some((channel, velocity)), Some(output)) => audio.set_chord_midi(
+                        Some(Box::new(Shared(output))),
+                        channel,
+                        velocity,
+                        self.drum_midi(drum),
+                    ),
+                    _ => audio.set_chord_midi(None, 0, 1, None),
+                }
+                self.playback_ctl.midi.output_applied = chord;
+                self.playback_ctl.midi.drum_applied = drum;
+            }
         }
-        self.playback_ctl.midi.output_applied = wanted;
     }
 }
 
@@ -235,35 +296,74 @@ mod tests {
     }
 
     #[test]
-    fn the_sink_is_set_only_while_a_port_is_connected_with_its_channel_and_velocity() {
-        let settings = MidiOutSettings { channel: 10, velocity: 90, ..Default::default() };
-        assert_eq!(sink_setting(false, &settings, GM_DRUM_MAP), None);
-        assert_eq!(sink_setting(true, &settings, GM_DRUM_MAP), Some((9, 90, None, false)));
-    }
-
-    #[test]
-    fn the_drum_notes_are_set_only_with_the_drum_score_on_its_channel() {
+    fn the_drum_setting_is_on_only_with_the_drum_score_on_its_channel() {
         let settings = MidiOutSettings { drum_score: true, drum_channel: 11, ..Default::default() };
-        let (_, _, drums, _) = sink_setting(true, &settings, GM_DRUM_MAP).unwrap();
-        let drums = drums.expect("the drum score is on");
+        let (drums, own) = drum_key(&settings, GM_DRUM_MAP).expect("the drum score is on");
         assert_eq!(drums.channel(), 10);
         assert_eq!(drums.note_of(Instrument::Kick, Technique::Normal), Some(35));
+        assert!(!own, "no drum port: the chords' connection");
+        assert_eq!(drum_key(&MidiOutSettings::default(), GM_DRUM_MAP), None);
     }
 
     #[test]
-    fn same_as_chords_keeps_one_connection_and_a_drum_port_is_its_own() {
+    fn same_as_chords_is_one_connection_and_a_drum_port_is_its_own() {
         let same = MidiOutSettings { drum_score: true, ..Default::default() };
-        let (_, _, _, own) = sink_setting(true, &same, GM_DRUM_MAP).unwrap();
-        assert!(!own, "the drum notes go to the chords' connection");
+        assert_eq!(drum_key(&same, GM_DRUM_MAP).map(|(_, own)| own), Some(false));
         let named = MidiOutSettings {
             drum_score: true,
             drum_port: Some("Synth".into()),
             ..Default::default()
         };
-        let (_, _, _, own) = sink_setting(true, &named, GM_DRUM_MAP).unwrap();
-        assert!(own);
-        // Choosing another port is a change of the sink's routing only.
-        assert_ne!(sink_setting(true, &same, GM_DRUM_MAP), sink_setting(true, &named, GM_DRUM_MAP));
+        assert_eq!(drum_key(&named, GM_DRUM_MAP).map(|(_, own)| own), Some(true));
+        // Choosing a port changes the drum setting, and only that.
+        assert_ne!(drum_key(&same, GM_DRUM_MAP), drum_key(&named, GM_DRUM_MAP));
+    }
+
+    #[test]
+    fn a_drum_option_changes_only_the_drums_and_a_chord_option_restarts_the_chords() {
+        let chord = Some((0, 100));
+        let plain =
+            drum_key(&MidiOutSettings { drum_score: true, ..Default::default() }, GM_DRUM_MAP);
+        let channel = drum_key(
+            &MidiOutSettings { drum_score: true, drum_channel: 11, ..Default::default() },
+            GM_DRUM_MAP,
+        );
+        // Switching the drum score or its channel: the drums only.
+        assert_eq!(sink_change(chord, chord, &plain, &None), SinkChange::Drums);
+        assert_eq!(sink_change(chord, chord, &channel, &plain), SinkChange::Drums);
+        // A drum port chosen: the drums only, too.
+        let own = drum_key(
+            &MidiOutSettings {
+                drum_score: true,
+                drum_port: Some("Synth".into()),
+                ..Default::default()
+            },
+            GM_DRUM_MAP,
+        );
+        assert_eq!(sink_change(chord, chord, &own, &plain), SinkChange::Drums);
+        // The chord channel or velocity, or a first sink: the chords.
+        assert_eq!(sink_change(Some((9, 100)), chord, &plain, &plain), SinkChange::Chords);
+        assert_eq!(sink_change(chord, None, &None, &None), SinkChange::Chords);
+        assert_eq!(sink_change(chord, chord, &plain, &plain), SinkChange::Nothing);
+    }
+
+    #[test]
+    fn the_chord_channel_and_velocity_are_what_the_chord_sink_is_set_with() {
+        let settings = MidiOutSettings { channel: 10, velocity: 90, ..Default::default() };
+        assert_eq!(settings.wire_channel_and_velocity(), (9, 90));
+    }
+
+    #[test]
+    fn the_echo_hint_shows_when_the_input_is_a_device_an_output_is_too() {
+        let out = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        // The same device as the chords' output: its notes come back.
+        assert!(echoes_hits(Some("TD-17"), &out(&["TD-17"])));
+        // A different device, or no connected output, or no input: no hint.
+        assert!(!echoes_hits(Some("TD-17"), &out(&["Synth"])));
+        assert!(!echoes_hits(Some("TD-17"), &[]));
+        assert!(!echoes_hits(None, &out(&["TD-17"])));
+        // The drum port counts too, next to the chords' port.
+        assert!(echoes_hits(Some("TD-17"), &out(&["Synth", "TD-17"])));
     }
 
     #[test]
