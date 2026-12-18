@@ -867,6 +867,7 @@ mod tests {
             chord_pad: false,
             drum_score: true,
             drum_channel: 11,
+            drum_port: Some("Synth".into()),
         };
         let saved = ron::to_string(&state).unwrap();
         let (restored, backup) = restore(Some(&saved));

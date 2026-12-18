@@ -146,6 +146,9 @@ pub(crate) struct MidiOutSettings {
     pub(crate) drum_score: bool,
     /// The channel of the drum notes, 1 to 16 (10 is General MIDI's drums).
     pub(crate) drum_channel: u8,
+    /// The port the drum notes go to, by name; `None` sends them to the
+    /// chords' port ("Same as chords"), on one connection.
+    pub(crate) drum_port: Option<String>,
 }
 
 impl Default for MidiOutSettings {
@@ -158,6 +161,7 @@ impl Default for MidiOutSettings {
             chord_pad: true,
             drum_score: false,
             drum_channel: 10,
+            drum_port: None,
         }
     }
 }
@@ -296,6 +300,7 @@ mod tests {
         assert!(!loaded.chord_pad);
         assert!(!loaded.drum_score);
         assert_eq!(loaded.drum_channel, 10);
+        assert_eq!(loaded.drum_port, None, "Same as chords");
     }
 
     #[test]

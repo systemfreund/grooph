@@ -7,7 +7,7 @@ mod trainer;
 mod voices;
 mod wav;
 
-pub use midi_out::{DrumNotes, MIDI_LATENCY_S};
+pub use midi_out::{DrumMidi, DrumNotes, MIDI_LATENCY_S};
 pub use sounds::Sound;
 pub use trainer::{GapClick, GapMode, GapMute, RampEnd, RampUnit, TempoRamp};
 
@@ -775,14 +775,16 @@ impl Audio {
     /// that is replaced or removed is silenced: its sounding notes end.
     ///
     /// With `drums`, the kit's hits go out too, on the drums' channel and
-    /// at their notes (see [`DrumNotes`]); a kit hit is sent when the click
-    /// plays it, and a note's gate is short and fixed.
+    /// at their notes (see [`DrumMidi`]); a kit hit is sent when the click
+    /// plays it, and a note's gate is short and fixed. Its own port, if it
+    /// has one, gets the hits and the turn-offs of the drum channel; the
+    /// chords and the hits share one timing either way.
     pub fn set_chord_midi(
         &mut self,
         sink: Option<Box<dyn TimedMidiSink>>,
         channel: u8,
         velocity: u8,
-        drums: Option<DrumNotes>,
+        drums: Option<DrumMidi>,
     ) {
         {
             let mut shared = lock(&self.shared_state);
@@ -799,6 +801,7 @@ impl Audio {
         // `pump_chord_midi` from the frame.
         let threaded = !cfg!(any(target_arch = "wasm32", test));
         let velocity = velocity.clamp(1, 127);
+        let drum_on = drums.is_some();
         self.chord_midi = Some(ChordMidi::new(
             Arc::clone(&self.midi_ring),
             sink,
@@ -809,7 +812,7 @@ impl Audio {
         ));
         let mut shared = lock(&self.shared_state);
         shared.midi_on = true;
-        shared.drum_midi_on = drums.is_some();
+        shared.drum_midi_on = drum_on;
         shared.is_dirty = true;
     }
 

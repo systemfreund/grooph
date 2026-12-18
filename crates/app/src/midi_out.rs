@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use grooph_audio::{Audio, DrumNotes};
+use grooph_audio::{Audio, DrumMidi, DrumNotes};
 use grooph_midi::{MidiOutPort, MidiOutput, TimedMidiSink};
 use log::warn;
 
@@ -37,8 +37,10 @@ impl<T: TimedMidiSink> TimedMidiSink for Shared<T> {
 }
 
 /// What the audio's sink is set to: the chord channel and velocity as sent
-/// (channel 0 to 15), and the drum notes when the drum score goes out.
-pub(crate) type SinkSetting = (u8, u8, Option<DrumNotes>);
+/// (channel 0 to 15), the drum notes when the drum score goes out, and
+/// whether the drum notes have a port of their own. Compared to decide
+/// whether the sink changes; the ports themselves are not part of it.
+pub(crate) type SinkSetting = (u8, u8, Option<DrumNotes>, bool);
 
 /// What the audio's sink should be while a port is connected, `None`
 /// otherwise. The drum notes are those of `drum_map`, the MIDI input's map.
@@ -55,8 +57,14 @@ pub(crate) fn sink_setting(
                 drum_map.iter().map(|e| (e.instrument, e.technique, e.note)),
             )
         });
-        (channel, velocity, drums)
+        (channel, velocity, drums, settings.drum_port.is_some())
     })
+}
+
+/// The port the saved drum port name is listed as, if it is listed.
+pub(crate) fn drum_port_id(saved: Option<&str>, listed: &[MidiOutPort]) -> Option<String> {
+    let name = saved?;
+    listed.iter().find(|port| port.name == name).map(|port| port.id.clone())
 }
 
 /// What to do about the saved port, given whether a port is connected and
@@ -91,43 +99,78 @@ impl Grooph {
         self.playback_ctl.midi.output.as_ref()
     }
 
+    /// The output of the drum notes' own port, if this build has one.
+    pub(crate) fn drum_midi_out(&self) -> Option<&SharedOutput> {
+        self.playback_ctl.midi.drum_output.as_ref()
+    }
+
     /// Whether a port is connected.
     pub(crate) fn midi_out_connected(&self) -> bool {
         self.midi_out().is_some_and(|output| lock(output).is_connected())
     }
 
-    /// Lists the ports and brings the connection in line with the saved port
-    /// (see [`reconcile`]). Called when the saved port is first known to be
-    /// listable, and by the picker's Look for devices.
+    /// Whether the drum notes' port is connected.
+    pub(crate) fn drum_midi_out_connected(&self) -> bool {
+        self.drum_midi_out().is_some_and(|output| lock(output).is_connected())
+    }
+
+    /// Lists the ports and brings the connections in line with the saved
+    /// ports (see [`reconcile`]). Called when the saved ports are first known
+    /// to be listable, and by the picker's Look for devices. Each connection
+    /// is its own: losing one port does not touch the other.
     pub(crate) fn refresh_midi_out(&mut self) {
-        let Some(output) = self.midi_out().cloned() else { return };
-        let ports = {
-            let mut output = lock(&output);
-            let ports = output.available_ports();
-            let saved = self.playback_ctl.devices.midi_out.port_id.as_deref();
-            match reconcile(saved, output.is_connected(), &ports) {
-                PortAction::Connect(id) => match output.connect(&id) {
-                    Ok(()) => self.playback_ctl.midi.output_error = None,
+        let saved_drum = self.playback_ctl.devices.midi_out.drum_port.clone();
+        if let Some(output) = self.midi_out().cloned() {
+            let ports = {
+                let mut output = lock(&output);
+                let ports = output.available_ports();
+                let saved = self.playback_ctl.devices.midi_out.port_id.as_deref();
+                match reconcile(saved, output.is_connected(), &ports) {
+                    PortAction::Connect(id) => match output.connect(&id) {
+                        Ok(()) => self.playback_ctl.midi.output_error = None,
+                        Err(err) => {
+                            warn!("Failed to reconnect MIDI out: {err}");
+                            self.playback_ctl.midi.output_error =
+                                Some(format!("Could not reconnect the MIDI out port. {err}"));
+                        }
+                    },
+                    PortAction::Disconnect => {
+                        warn!("The MIDI out port is gone");
+                        output.disconnect();
+                    }
+                    PortAction::Keep => {}
+                }
+                ports
+            };
+            self.playback_ctl.midi.output_ports = ports;
+        }
+        if let Some(drum) = self.drum_midi_out().cloned() {
+            let mut drum = lock(&drum);
+            let ports = drum.available_ports();
+            let saved = drum_port_id(saved_drum.as_deref(), &ports);
+            match reconcile(saved.as_deref(), drum.is_connected(), &ports) {
+                PortAction::Connect(id) => match drum.connect(&id) {
+                    Ok(()) => self.playback_ctl.midi.drum_output_error = None,
                     Err(err) => {
-                        warn!("Failed to reconnect MIDI out: {err}");
-                        self.playback_ctl.midi.output_error =
-                            Some(format!("Could not reconnect the MIDI out port. {err}"));
+                        warn!("Failed to reconnect the drum MIDI port: {err}");
+                        self.playback_ctl.midi.drum_output_error =
+                            Some(format!("Could not reconnect the drum port. {err}"));
                     }
                 },
                 PortAction::Disconnect => {
-                    warn!("The MIDI out port is gone");
-                    output.disconnect();
+                    warn!("The drum MIDI port is gone");
+                    drum.disconnect();
                 }
                 PortAction::Keep => {}
             }
-            ports
-        };
-        self.playback_ctl.midi.output_ports = ports;
+        }
     }
 
-    /// Gives `audio` the chord sink for the connected port, and its trim.
-    /// The sink is only changed when its channels, velocity or drum notes
-    /// change or the connection does: a new sink restarts the chord notes.
+    /// Gives `audio` the chord sink for the connected port, its drum port's
+    /// sink, and its trim. The sink is only changed when its channels,
+    /// velocity, drum notes or drum routing change or the connection does: a
+    /// new sink restarts the chord notes. A drum port that is gone sends
+    /// nothing, and the chords keep their port.
     pub(crate) fn sync_chord_midi(&mut self, audio: &mut Audio) {
         let settings = self.playback_ctl.devices.midi_out.clone();
         audio.set_midi_trim(settings.latency_s());
@@ -137,7 +180,14 @@ impl Grooph {
             return;
         }
         match (wanted, self.midi_out().cloned()) {
-            (Some((channel, velocity, drums)), Some(output)) => {
+            (Some((channel, velocity, drums, own_port)), Some(output)) => {
+                let drums = drums.map(|notes| DrumMidi {
+                    notes,
+                    own_port: match (own_port, self.drum_midi_out().cloned()) {
+                        (true, Some(drum)) => Some(Box::new(Shared(drum)) as _),
+                        _ => None,
+                    },
+                });
                 audio.set_chord_midi(Some(Box::new(Shared(output))), channel, velocity, drums);
             }
             _ => audio.set_chord_midi(None, 0, 1, None),
@@ -188,16 +238,40 @@ mod tests {
     fn the_sink_is_set_only_while_a_port_is_connected_with_its_channel_and_velocity() {
         let settings = MidiOutSettings { channel: 10, velocity: 90, ..Default::default() };
         assert_eq!(sink_setting(false, &settings, GM_DRUM_MAP), None);
-        assert_eq!(sink_setting(true, &settings, GM_DRUM_MAP), Some((9, 90, None)));
+        assert_eq!(sink_setting(true, &settings, GM_DRUM_MAP), Some((9, 90, None, false)));
     }
 
     #[test]
     fn the_drum_notes_are_set_only_with_the_drum_score_on_its_channel() {
         let settings = MidiOutSettings { drum_score: true, drum_channel: 11, ..Default::default() };
-        let (_, _, drums) = sink_setting(true, &settings, GM_DRUM_MAP).unwrap();
+        let (_, _, drums, _) = sink_setting(true, &settings, GM_DRUM_MAP).unwrap();
         let drums = drums.expect("the drum score is on");
         assert_eq!(drums.channel(), 10);
         assert_eq!(drums.note_of(Instrument::Kick, Technique::Normal), Some(35));
+    }
+
+    #[test]
+    fn same_as_chords_keeps_one_connection_and_a_drum_port_is_its_own() {
+        let same = MidiOutSettings { drum_score: true, ..Default::default() };
+        let (_, _, _, own) = sink_setting(true, &same, GM_DRUM_MAP).unwrap();
+        assert!(!own, "the drum notes go to the chords' connection");
+        let named = MidiOutSettings {
+            drum_score: true,
+            drum_port: Some("Synth".into()),
+            ..Default::default()
+        };
+        let (_, _, _, own) = sink_setting(true, &named, GM_DRUM_MAP).unwrap();
+        assert!(own);
+        // Choosing another port is a change of the sink's routing only.
+        assert_ne!(sink_setting(true, &same, GM_DRUM_MAP), sink_setting(true, &named, GM_DRUM_MAP));
+    }
+
+    #[test]
+    fn the_drum_port_is_found_by_its_name() {
+        let listed = [port("a"), MidiOutPort { id: "7:0".into(), name: "Synth".into() }];
+        assert_eq!(drum_port_id(Some("Synth"), &listed), Some("7:0".into()));
+        assert_eq!(drum_port_id(Some("Gone"), &listed), None);
+        assert_eq!(drum_port_id(None, &listed), None);
     }
 
     #[test]

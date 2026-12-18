@@ -511,8 +511,12 @@ impl App for Grooph {
 
         // A saved MIDI out port is reconnected once the output can list ports
         // (on the web, after the browser granted access).
+        // A saved drum port waits for its own access too.
+        let drum_ready = self.playback_ctl.devices.midi_out.drum_port.is_none()
+            || self.drum_midi_out().is_none_or(|output| crate::midi_out::lock(output).is_ready());
         if self.playback_ctl.midi.output_pending
             && self.midi_out().is_some_and(|output| crate::midi_out::lock(output).is_ready())
+            && drum_ready
         {
             self.playback_ctl.midi.output_pending = false;
             self.refresh_midi_out();
@@ -1539,18 +1543,18 @@ impl Grooph {
 
         // MIDI out: the saved port is reconnected at the first frame where
         // ports can be listed (see `Grooph::refresh_midi_out`).
-        let midi_out_pending = state.devices.midi_out.port_id.is_some();
-        let midi_out = if embed.is_some() {
-            None
-        } else {
-            match grooph_midi::MidiOutput::new() {
-                Ok(output) => Some(Arc::new(std::sync::Mutex::new(output))),
-                Err(err) => {
-                    warn!("Failed to initialize MIDI out: {:?}", err);
-                    None
-                }
+        let midi_out_pending =
+            state.devices.midi_out.port_id.is_some() || state.devices.midi_out.drum_port.is_some();
+        // The drum notes' own port is a second output, with its own connection.
+        let new_output = || match grooph_midi::MidiOutput::new() {
+            Ok(output) => Some(Arc::new(std::sync::Mutex::new(output))),
+            Err(err) => {
+                warn!("Failed to initialize MIDI out: {:?}", err);
+                None
             }
         };
+        let (midi_out, drum_output) =
+            if embed.is_some() { (None, None) } else { (new_output(), new_output()) };
 
         let platform = PlatformRuntime::new();
         platform.install_listeners(cc.egui_ctx.clone());
@@ -1602,6 +1606,8 @@ impl Grooph {
                     input: midi_input,
                     available_ports: midi_input_ports,
                     output: midi_out,
+                    drum_output,
+                    drum_output_error: None,
                     output_ports: Vec::new(),
                     output_applied: None,
                     output_pending: midi_out_pending,

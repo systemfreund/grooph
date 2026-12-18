@@ -239,6 +239,11 @@ pub(crate) struct MidiState {
     /// What the sink the audio has was set to (see [`crate::midi_out::SinkSetting`]),
     /// `None` while it has none. Reset when the audio is made anew.
     pub(crate) output_applied: Option<crate::midi_out::SinkSetting>,
+    /// The output the drum notes go to, when they have a port of their own
+    /// (see `MidiOutSettings::drum_port`). `None` where there is no output.
+    pub(crate) drum_output: Option<crate::midi_out::SharedOutput>,
+    /// Why the last drum port connect failed, shown in the picker.
+    pub(crate) drum_output_error: Option<String>,
     /// The saved port is to be connected once ports can be listed (on the web,
     /// after access is granted).
     pub(crate) output_pending: bool,
