@@ -1340,6 +1340,18 @@ impl MetronomeSource {
     }
 }
 
+/// The factor a bar's written tempo (`written_bpm`) is scaled by while the
+/// external tempo `ratio` (the device's tempo over the page's `page_bpm`) is
+/// set: every bar plays at the page's tempo times the ratio, so the written
+/// tempos of a score are paused under the sync, as the ramp is. The audio and
+/// the playback cursor both use this rule.
+pub fn sync_bar_scale(page_bpm: u32, written_bpm: u32, ratio: f64) -> f64 {
+    if page_bpm == 0 || written_bpm == 0 {
+        return ratio;
+    }
+    ratio * f64::from(page_bpm) / f64::from(written_bpm)
+}
+
 impl MetronomeSource {
     /// Chord MIDI at the start of a chord: the note-offs of the chord before,
     /// then the note-ons of this one, unless `silenced` (a gap bar).
@@ -1466,10 +1478,7 @@ impl MetronomeSource {
         if let Some(ratio) = self.sync_tempo.get() {
             let bar = params.timing.measure_at_global_tick(self.tick_source.cursor());
             let written = params.timing.bpm_in_measure(bar);
-            if params.bpm == 0 || written == 0 {
-                return ratio;
-            }
-            return ratio * f64::from(params.bpm) / f64::from(written);
+            return sync_bar_scale(params.bpm, written, ratio);
         }
         if !params.ramp.enabled || params.bpm == 0 || self.tick_source.in_count_in() {
             return 1.0;

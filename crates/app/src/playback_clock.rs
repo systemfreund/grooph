@@ -13,6 +13,28 @@ pub(crate) type AudioPos = (f64, u64);
 /// Share of the distance to the audio position the cursor closes per frame.
 const AUDIO_NUDGE: f64 = 0.1;
 
+/// The external tempo under the MIDI sync: the page's tempo and the ratio the
+/// audio runs at. While it is set, every bar moves at the page's tempo times
+/// the ratio, as the audio plays it (see [`grooph_audio::sync_bar_scale`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SyncTempo {
+    pub(crate) page_bpm: u32,
+    pub(crate) ratio: f64,
+}
+
+/// The rate of measure `m` in ticks per second: its written tempo, or under
+/// the sync [`SyncTempo`]'s.
+fn rate_in_measure(timing: &ScoreTiming, m: usize, sync: Option<SyncTempo>) -> f64 {
+    let written = timing.ticks_per_sec_in_measure(m);
+    match sync {
+        None => written,
+        Some(s) => {
+            let bpm = timing.bpm_in_measure(m);
+            written * grooph_audio::sync_bar_scale(s.page_bpm, bpm, s.ratio)
+        }
+    }
+}
+
 /// Cursor position (global ticks) `dt` seconds after `tick`: moves at the
 /// playing measure's rate, then follows the audio position (shifted back by
 /// `latency_s`), snapping when more than half a beat off and nudging
@@ -23,6 +45,7 @@ const AUDIO_NUDGE: f64 = 0.1;
 /// `next_loop` is the range the next bar comes from at a barline (the
 /// document's, which the engine takes over there; see
 /// [`crate::loop_range`]), `timing`'s otherwise.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn advance_tick(
     tick: f64,
     dt: f64,
@@ -31,13 +54,14 @@ pub(crate) fn advance_tick(
     counting_in: bool,
     timing: &ScoreTiming,
     next_loop: BarRange,
+    sync: Option<SyncTempo>,
 ) -> f64 {
     if counting_in {
         // Hold the cursor on the first downbeat until the count-in bar is over.
         return loop_start(timing);
     }
     let current_m = timing.measure_at_global_tick(tick);
-    let mut next = tick + timing.ticks_per_sec_in_measure(current_m) * dt;
+    let mut next = tick + rate_in_measure(timing, current_m, sync) * dt;
 
     if let Some((raw_audio_tick, audio_total)) = audio_pos
         && audio_total > 0
@@ -46,7 +70,7 @@ pub(crate) fn advance_tick(
         // The latency offset uses the playing measure's rate (a sub-tick
         // approximation across time signature changes).
         let audio_m = timing.measure_at_global_tick(raw_audio_tick);
-        let offset_ticks = latency_s * timing.ticks_per_sec_in_measure(audio_m);
+        let offset_ticks = latency_s * rate_in_measure(timing, audio_m, sync);
         let audio_tick =
             heard_tick(raw_audio_tick, offset_ticks, audio_m, current_m, timing, next_loop);
 
@@ -182,7 +206,7 @@ mod tests {
     fn without_audio_the_cursor_runs_at_the_tempo() {
         let t = timing();
         let tps = t.ticks_per_sec_in_measure(0);
-        assert_eq!(advance_tick(0.0, 0.5, None, 0.0, false, &t, t.loop_bars()), tps * 0.5);
+        assert_eq!(advance_tick(0.0, 0.5, None, 0.0, false, &t, t.loop_bars(), None), tps * 0.5);
     }
 
     #[test]
@@ -190,7 +214,8 @@ mod tests {
         let t = timing();
         let total = t.total_loop_ticks() as f64;
         let tps = t.ticks_per_sec_in_measure(1);
-        let next = advance_tick(total - 1.0, 1.0 / tps * 3.0, None, 0.0, false, &t, t.loop_bars());
+        let next =
+            advance_tick(total - 1.0, 1.0 / tps * 3.0, None, 0.0, false, &t, t.loop_bars(), None);
         assert!((next - 2.0).abs() < 1e-6, "{next}");
     }
 
@@ -200,10 +225,14 @@ mod tests {
         let total = t.total_loop_ticks();
         let tpb = t.ticks_per_beat_in_measure(0) as f64;
         // A tenth of a beat ahead: close a tenth of the gap.
-        let near = advance_tick(0.0, 0.0, Some((tpb * 0.1, total)), 0.0, false, &t, t.loop_bars());
+        let near =
+            advance_tick(0.0, 0.0, Some((tpb * 0.1, total)), 0.0, false, &t, t.loop_bars(), None);
         assert!((near - tpb * 0.01).abs() < 1e-6, "{near}");
         // A beat ahead: jump there.
-        assert_eq!(advance_tick(0.0, 0.0, Some((tpb, total)), 0.0, false, &t, t.loop_bars()), tpb);
+        assert_eq!(
+            advance_tick(0.0, 0.0, Some((tpb, total)), 0.0, false, &t, t.loop_bars(), None),
+            tpb
+        );
     }
 
     #[test]
@@ -213,7 +242,8 @@ mod tests {
         let tps = t.ticks_per_sec_in_measure(0);
         let tpb = t.ticks_per_beat_in_measure(0) as f64;
         // Audio two beats in, half a second of latency (one beat at 120 BPM).
-        let next = advance_tick(0.0, 0.0, Some((2.0 * tpb, total)), 0.5, false, &t, t.loop_bars());
+        let next =
+            advance_tick(0.0, 0.0, Some((2.0 * tpb, total)), 0.5, false, &t, t.loop_bars(), None);
         assert!((next - (2.0 * tpb - 0.5 * tps)).abs() < 1e-6, "{next}");
     }
 
@@ -223,8 +253,16 @@ mod tests {
         let total = t.total_loop_ticks();
         let tpb = t.ticks_per_beat_in_measure(0) as f64;
         let near_end = total as f64 - tpb * 0.1;
-        let next =
-            advance_tick(near_end, 0.0, Some((tpb * 0.1, total)), 0.0, false, &t, t.loop_bars());
+        let next = advance_tick(
+            near_end,
+            0.0,
+            Some((tpb * 0.1, total)),
+            0.0,
+            false,
+            &t,
+            t.loop_bars(),
+            None,
+        );
         // Nudged forward across the wrap, not dragged back through the score.
         assert!(next > near_end, "{next}");
     }
@@ -232,7 +270,10 @@ mod tests {
     #[test]
     fn counting_in_holds_the_cursor() {
         let t = timing();
-        assert_eq!(advance_tick(500.0, 0.1, Some((-10.0, 1)), 0.0, true, &t, t.loop_bars()), 0.0);
+        assert_eq!(
+            advance_tick(500.0, 0.1, Some((-10.0, 1)), 0.0, true, &t, t.loop_bars(), None),
+            0.0
+        );
     }
 
     /// Four bars of 4/4 at 120 BPM with bars `a..=b` (from 1) looping.
@@ -251,10 +292,10 @@ mod tests {
         let t = looping(2, 3);
         let tps = t.ticks_per_sec_in_measure(0);
         let start = t.measure_start_tick(1) as f64;
-        assert_eq!(advance_tick(900.0, 0.1, None, 0.0, true, &t, t.loop_bars()), start);
+        assert_eq!(advance_tick(900.0, 0.1, None, 0.0, true, &t, t.loop_bars(), None), start);
         // From the end of bar 3 into bar 2, never bar 4.
         let end = t.measure_start_tick(3) as f64;
-        let next = advance_tick(end - 1.0, 3.0 / tps, None, 0.0, false, &t, t.loop_bars());
+        let next = advance_tick(end - 1.0, 3.0 / tps, None, 0.0, false, &t, t.loop_bars(), None);
         assert!((next - (start + 2.0)).abs() < 1e-6, "{next}");
         // Audio just past the loop's start, latency taking it back before it:
         // the end of the loop, not bar 1.
@@ -267,6 +308,7 @@ mod tests {
             false,
             &t,
             t.loop_bars(),
+            None,
         );
         assert!(next > t.measure_start_tick(2) as f64 && next < end, "{next}");
     }
@@ -278,16 +320,25 @@ mod tests {
         let tps = t.ticks_per_sec_in_measure(0);
         let in_bar_1 = 100.0;
         assert_eq!(
-            advance_tick(in_bar_1, 0.5, None, 0.0, false, &t, t.loop_bars()),
+            advance_tick(in_bar_1, 0.5, None, 0.0, false, &t, t.loop_bars(), None),
             in_bar_1 + 0.5 * tps
         );
         let bar_2 = t.measure_start_tick(1) as f64;
-        let next = advance_tick(bar_2 - 1.0, 3.0 / tps, None, 0.0, false, &t, t.loop_bars());
+        let next = advance_tick(bar_2 - 1.0, 3.0 / tps, None, 0.0, false, &t, t.loop_bars(), None);
         assert!((next - (t.measure_start_tick(2) as f64 + 2.0)).abs() < 1e-6, "{next}");
         // The audio playing there too keeps the cursor where it is.
         let total = t.total_loop_ticks();
         assert_eq!(
-            advance_tick(in_bar_1, 0.0, Some((in_bar_1, total)), 0.0, false, &t, t.loop_bars()),
+            advance_tick(
+                in_bar_1,
+                0.0,
+                Some((in_bar_1, total)),
+                0.0,
+                false,
+                &t,
+                t.loop_bars(),
+                None
+            ),
             in_bar_1
         );
     }
@@ -346,12 +397,52 @@ mod tests {
         let tps = old.ticks_per_sec_in_measure(0);
         let near_end_of_5 = old.measure_start_tick(5) as f64 - 0.05 * tps;
         let engine = Some((old.measure_start_tick(2) as f64 + 0.05 * tps, old.total_loop_ticks()));
-        let next = advance_tick(near_end_of_5, 0.0, engine, 0.1, false, &old, new);
+        let next = advance_tick(near_end_of_5, 0.0, engine, 0.1, false, &old, new, None);
         assert_eq!(old.measure_at_global_tick(next), 4, "{next}");
         // Once the cursor is in bar 3 too, the bar before it is bar 5, the
         // new range's last, not the old range's.
         let in_3 = old.measure_start_tick(2) as f64 + 1.0;
-        let next = advance_tick(in_3, 0.0, engine, 0.2, false, &old, new);
+        let next = advance_tick(in_3, 0.0, engine, 0.2, false, &old, new, None);
         assert_eq!(old.measure_at_global_tick(next), 4, "{next}");
+    }
+
+    /// Four bars of 4/4 with the third at 60 bpm, on a page at 120 bpm.
+    fn two_tempos() -> ScoreTiming {
+        let mut score = Score::new(
+            (0..4)
+                .map(|_| grooph_measure::click::meter_click_bar(TimeSignature::FOUR_FOUR))
+                .collect(),
+        );
+        assert!(score.set_tempo_change(2, Some(60)));
+        ScoreTiming::from_score(&score, 120)
+    }
+
+    /// Frames of 1/120 s for `seconds`, at `sync`: the tick after them.
+    fn after(t: &ScoreTiming, seconds: f64, sync: Option<SyncTempo>) -> f64 {
+        let frame = 1.0 / 120.0;
+        let mut tick = 0.0;
+        for _ in 0..(seconds * 120.0).round() as usize {
+            tick = advance_tick(tick, frame, None, 0.0, false, t, t.loop_bars(), sync);
+        }
+        tick
+    }
+
+    #[test]
+    fn under_the_sync_every_bar_runs_at_the_page_tempo_times_the_ratio() {
+        // The clock sets 120 bpm on the page's 120 (ratio 1.0): the written 60 of
+        // the third bar is paused, as the audio pauses it. Six seconds at 120
+        // bpm are twelve beats, not the ten a written 60 would give.
+        let t = two_tempos();
+        let tpq = f64::from(grooph_measure::grid::DEFAULT_GRID.ticks_per_whole) / 4.0;
+        let sync = Some(SyncTempo { page_bpm: 120, ratio: 1.0 });
+        let synced = after(&t, 6.0, sync);
+        assert!((synced - 12.0 * tpq).abs() < 0.001 * 12.0 * tpq, "{synced}");
+        // The clock at 90 bpm on a 120 page is three quarters of that.
+        let slower = after(&t, 6.0, Some(SyncTempo { page_bpm: 120, ratio: 0.75 }));
+        assert!((slower - 0.75 * 12.0 * tpq).abs() < 0.001 * 12.0 * tpq, "{slower}");
+        // Without the sync the written tempo is kept: four seconds (two bars at
+        // 120 bpm) are eight beats, and two more seconds at 60 bpm give two.
+        let written = after(&t, 6.0, None);
+        assert!((written - 10.0 * tpq).abs() < 0.001 * 10.0 * tpq, "{written}");
     }
 }
