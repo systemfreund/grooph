@@ -1653,6 +1653,7 @@ impl Grooph {
                     sync_following: false,
                     sync_seek_now: false,
                     sync_ratio: None,
+                    sync_shown: None,
                     sync_error: None,
                 },
                 mic: MicState::default(),
