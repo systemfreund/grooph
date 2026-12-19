@@ -1457,13 +1457,20 @@ impl MetronomeSource {
         Some(BarState { bar, muted, loop_len: self.tick_source.loop_len() })
     }
 
-    /// Ratio of the tempo the cursor runs at to the score tempo. The external
-    /// tempo, while set, is the whole answer: the ramp is paused under it.
+    /// Ratio of the tempo the cursor runs at to the score's timing (which
+    /// carries each bar's written tempo). The external tempo, while set, is
+    /// the whole answer: the ramp and the written tempos are paused under it,
+    /// so every bar runs at the page's tempo times the external ratio.
     fn tempo_scale(&self) -> f64 {
-        if let Some(ratio) = self.sync_tempo.get() {
-            return ratio;
-        }
         let params = &self.local_params.plan;
+        if let Some(ratio) = self.sync_tempo.get() {
+            let bar = params.timing.measure_at_global_tick(self.tick_source.cursor());
+            let written = params.timing.bpm_in_measure(bar);
+            if params.bpm == 0 || written == 0 {
+                return ratio;
+            }
+            return ratio * f64::from(params.bpm) / f64::from(written);
+        }
         if !params.ramp.enabled || params.bpm == 0 || self.tick_source.in_count_in() {
             return 1.0;
         }
@@ -2773,6 +2780,34 @@ mod sync_tests {
         // Without the external tempo the ramp does climb.
         let climbing = cursor_after(120, ramped, None, 4 * SAMPLES);
         assert!(climbing > 1.2 * steady, "{climbing} vs {steady}");
+    }
+
+    /// Four bars of 4/4 clicks, the first at 120 bpm (the page's tempo) and
+    /// then every bar from the third at 60 bpm.
+    fn two_tempos() -> Score {
+        let mut score = four_bars();
+        assert!(score.set_tempo_change(2, Some(60)));
+        score
+    }
+
+    #[test]
+    fn under_the_external_tempo_a_tempo_change_in_the_score_does_not_change_the_tempo() {
+        // The clock sets the tempo: at the page's 120 bpm (ratio 1.0) the cursor
+        // runs at 120 bpm through the tempo change too, not at the written 60.
+        let samples = 281 * 1024; // about six seconds: into the third bar
+        let mut audio = Audio::new(120).unwrap();
+        audio.skip_output = true;
+        audio.set_playback_options(clicks());
+        audio.set_sync_tempo(Some(1.0));
+        audio.update(&PlayerState::Playing, 120, &two_tempos(), 0.0);
+        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
+        for _ in 0..samples {
+            source.next().unwrap();
+        }
+        source.next().unwrap();
+        let cursor = audio.playback_position().unwrap().0;
+        let want = samples as f64 / f64::from(RATE) * 2.0 * ticks_per_quarter();
+        assert!((cursor - want).abs() < 0.001 * want, "{cursor} vs {want}");
     }
 
     #[test]
