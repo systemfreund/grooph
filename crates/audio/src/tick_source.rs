@@ -93,7 +93,7 @@ impl TickSource {
     }
 
     /// The loop's first tick, or 0 for an empty timing.
-    fn loop_start(timing: &ScoreTiming) -> f64 {
+    pub(crate) fn loop_start(timing: &ScoreTiming) -> f64 {
         if timing.measure_count() == 0 { 0.0 } else { timing.loop_start_tick() as f64 }
     }
 

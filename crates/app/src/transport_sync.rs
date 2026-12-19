@@ -24,6 +24,10 @@ pub(crate) const PHASE_GAIN: f64 = 0.2;
 pub(crate) const MAX_TRIM: f64 = 0.01;
 /// An error beyond this (in beats) jumps the cursor instead of steering it.
 pub(crate) const SNAP_BEATS: f64 = 0.25;
+/// After a Start or Continue, the cursor is snapped onto the device's beats
+/// until its error is under this (ms), at most [`SETTLE_LIMIT_S`] long.
+pub(crate) const SETTLE_MS: f64 = 2.0;
+pub(crate) const SETTLE_LIMIT_S: f64 = 5.0;
 /// Ratios of the device's tempo to the score's outside this are not followed.
 const RATIO_RANGE: (f64, f64) = (0.25, 4.0);
 /// The ports are listed again this often (s).
@@ -75,6 +79,98 @@ pub(crate) fn target_tick(loop_start: f64, quarters: f64, loop_ticks: f64) -> f6
 pub(crate) fn loop_error(target: f64, cursor: f64, loop_ticks: f64) -> f64 {
     let d = (target - cursor).rem_euclid(loop_ticks);
     if d > loop_ticks / 2.0 { d - loop_ticks } else { d }
+}
+
+/// The beat of the grid from `origin` at or before `tick`.
+fn beat_at_or_before(tick: f64, origin: f64) -> f64 {
+    let tpq = ticks_per_quarter();
+    origin + ((tick - origin) / tpq + 1e-9).floor() * tpq
+}
+
+/// Whether a click (a beat of the grid from `origin`) lies in `[lo, hi)`.
+/// A seek over a click skips it (forward) or plays it again (backward), so
+/// the settle phase seeks only where none lies.
+fn click_between(lo: f64, hi: f64, origin: f64) -> bool {
+    let tpq = ticks_per_quarter();
+    // A tick a hair under a beat counts as on it: the grid is exact in ticks.
+    let next = origin + ((lo - origin) / tpq - 1e-9).ceil() * tpq;
+    next < hi
+}
+
+/// The settle phase's decision for one frame.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Settle {
+    /// Within [`SETTLE_MS`] of the device's beat: the phase is over.
+    Done,
+    /// Seek the cursor to the target.
+    Seek(f64),
+    /// Not yet: the move would skip or repeat a click. The trim goes on meanwhile.
+    Hold,
+}
+
+/// One frame of the settle phase: snap the cursor to `target` once its error
+/// is above [`SETTLE_MS`], unless the seek would skip or repeat a click (then
+/// it waits: the cursor passes the click first). An error beyond
+/// [`SNAP_BEATS`] is a seek whatever clicks it crosses, as in [`follow`].
+pub(crate) fn settle_step(
+    target: f64,
+    cursor: f64,
+    loop_start: f64,
+    loop_ticks: f64,
+    clock_bpm: f64,
+) -> Settle {
+    let err = loop_error(target, cursor, loop_ticks);
+    let ticks_per_ms = ticks_per_quarter() * clock_bpm / 60_000.0;
+    if err.abs() < SETTLE_MS * ticks_per_ms {
+        return Settle::Done;
+    }
+    if err.abs() > SNAP_BEATS * ticks_per_quarter() {
+        return Settle::Seek(target);
+    }
+    let (lo, hi) = if err > 0.0 { (cursor, cursor + err) } else { (cursor + err, cursor) };
+    if click_between(lo, hi, loop_start) { Settle::Hold } else { Settle::Seek(target) }
+}
+
+/// Where the cursor is, where the clock says it should be, and the loop.
+pub(crate) struct Steer {
+    pub(crate) target: f64,
+    pub(crate) cursor: f64,
+    pub(crate) loop_start: f64,
+    pub(crate) loop_ticks: f64,
+    pub(crate) clock_bpm: f64,
+}
+
+/// The seek a frame asks for, and whether the settle phase ends with it.
+///
+/// A Continue seeks whatever is in flight. Otherwise a seek waits until the one
+/// before has been applied (`pending`): the cursor read now is not yet moved.
+/// While settling, [`settle_step`] decides; after it, `follow_seek` (the
+/// snap of [`follow`]) does.
+pub(crate) fn steer_seek(
+    seek_now: bool,
+    pending: bool,
+    settling: bool,
+    at: &Steer,
+    follow_seek: Option<f64>,
+) -> (Option<f64>, bool) {
+    if seek_now {
+        // The play restarted at the loop's start, and the clock's beat may be
+        // just behind the position: a seek past it would skip its click. The
+        // seek lands on the beat (its click plays at the landing); the settle
+        // phase then closes the rest of the offset.
+        return (Some(beat_at_or_before(at.target, at.loop_start)), false);
+    }
+    if pending {
+        return (None, false);
+    }
+    if !settling {
+        return (follow_seek, false);
+    }
+    match settle_step(at.target, at.cursor, at.loop_start, at.loop_ticks, at.clock_bpm) {
+        Settle::Done => (None, true),
+        Settle::Seek(to) => (Some(to), false),
+        Settle::Hold => (None, false),
+    }
 }
 
 /// What the audio does for one frame of following.
@@ -301,6 +397,10 @@ impl Grooph {
                 Transport::Start => false,
                 _ => plan.seek_now,
             };
+            self.playback_ctl.midi.sync_settle_until = match event {
+                Transport::Stop => None,
+                _ => Some(now + SETTLE_LIMIT_S),
+            };
             // A play can be refused (a drum map is open): then nothing follows.
             if self.playback_ctl.transport_state != TransportState::Playing {
                 self.playback_ctl.midi.sync_following = false;
@@ -350,17 +450,26 @@ impl Grooph {
         // The cursor is compared with the clock at the time its sample plays,
         // so a click lands on the clock's beat; without the output's playout
         // times, the clock is read at this frame.
-        let at_steer = timed.playout.unwrap_or(now);
-        let at_seek = timed.playout_seek.unwrap_or(now);
-        let Some(q) = input.quarters_at(at_steer) else {
+        let at = timed.playout.unwrap_or(now);
+        let Some(q) = input.quarters_at(at) else {
             return;
         };
         let target = target_tick(loop_start, q, loop_ticks);
         let step = follow(target, timed.tick, loop_ticks, clock_bpm, plan_bpm);
-        if seek_now || step.seek.is_some() {
-            // A seek takes effect at the next block: the clock is read at its playout.
-            let q_seek = input.quarters_at(at_seek).unwrap_or(q);
-            audio.seek(target_tick(loop_start, q_seek, loop_ticks));
+        let settling = self.playback_ctl.midi.sync_settle_until.is_some_and(|until| now < until);
+        let steer = Steer { target, cursor: timed.tick, loop_start, loop_ticks, clock_bpm };
+        let (seek, settled) = steer_seek(seek_now, timed.seek_pending, settling, &steer, step.seek);
+        if settled {
+            self.playback_ctl.midi.sync_settle_until = None;
+        }
+        if let Some(to) = seek {
+            // A Continue's seek lands on its tick as it is (a beat, see `steer_seek`),
+            // so the beat's click plays at the landing; the others are anchored.
+            if seek_now {
+                audio.seek(to);
+            } else {
+                audio.seek_at(to, at);
+            }
             self.playback_ctl.midi.sync_seek_now = false;
         }
         audio.set_sync_tempo(Some(step.ratio));
@@ -505,6 +614,224 @@ mod tests {
     fn off_disconnects_and_nothing_saved_keeps_nothing_to_do() {
         assert_eq!(port_step(None, true, None), PortStep::Off);
         assert_eq!(port_step(None, false, None), PortStep::Keep);
+    }
+
+    #[test]
+    fn a_settle_seek_lands_on_the_clock_when_it_skips_and_repeats_no_click() {
+        let tpq = ticks_per_quarter();
+        let loop_ticks = 64.0 * tpq;
+        // Eighty-five milliseconds behind at 120 bpm: the clock's beat 1 is
+        // ahead of the cursor, and no click lies between them.
+        let cursor = tpq * 0.83;
+        let target = tpq;
+        assert_eq!(settle_step(target, cursor, 0.0, loop_ticks, 120.0), Settle::Seek(target));
+        // A move back over no click (both past beat 1, none between): seeks.
+        assert_eq!(
+            settle_step(tpq * 1.2, tpq * 1.5, 0.0, loop_ticks, 120.0),
+            Settle::Seek(tpq * 1.2)
+        );
+    }
+
+    #[test]
+    fn a_settle_is_done_within_the_threshold_and_holds_over_a_click() {
+        let tpq = ticks_per_quarter();
+        let loop_ticks = 64.0 * tpq;
+        // 1.5 ms behind at 120 bpm (2 ms is 0.004 beats): done, no seek.
+        let near = settle_step(tpq, tpq - 0.003 * tpq, 0.0, loop_ticks, 120.0);
+        assert_eq!(near, Settle::Done);
+        // The target lies past beat 1 from a cursor before it: that click
+        // would be skipped, so the seek waits for the cursor to pass it.
+        let skip = settle_step(tpq * 1.1, tpq * 0.9, 0.0, loop_ticks, 120.0);
+        assert_eq!(skip, Settle::Hold);
+        // A move back to before beat 1, from past it: that click would play twice.
+        let repeat = settle_step(tpq * 1.0, tpq * 1.1, 0.0, loop_ticks, 120.0);
+        assert_eq!(repeat, Settle::Hold);
+    }
+
+    #[test]
+    fn a_settle_error_beyond_a_snap_seeks_whatever_clicks_it_crosses() {
+        let tpq = ticks_per_quarter();
+        let loop_ticks = 64.0 * tpq;
+        assert_eq!(settle_step(0.3 * tpq, 0.0, 0.0, loop_ticks, 120.0), Settle::Seek(0.3 * tpq));
+    }
+
+    #[test]
+    fn a_seek_is_held_while_one_is_in_flight_and_a_continue_always_seeks() {
+        let tpq = ticks_per_quarter();
+        let loop_ticks = 64.0 * tpq;
+        let behind = |pending, settling| {
+            let at = Steer {
+                target: tpq,
+                cursor: tpq * 0.83,
+                loop_start: 0.0,
+                loop_ticks,
+                clock_bpm: 120.0,
+            };
+            steer_seek(false, pending, settling, &at, None)
+        };
+        assert_eq!(behind(true, true), (None, false));
+        assert_eq!(behind(false, true), (Some(tpq), false));
+        // Settled: the steady snap decides, and nothing else.
+        assert_eq!(behind(false, false), (None, false));
+        let at = |target, cursor| Steer {
+            target,
+            cursor,
+            loop_start: 0.0,
+            loop_ticks,
+            clock_bpm: 120.0,
+        };
+        let snap = steer_seek(false, false, false, &at(tpq, 0.0), Some(tpq));
+        assert_eq!(snap, (Some(tpq), false));
+        // A Continue seeks even with one in flight, to the beat at or before the target.
+        let cont = steer_seek(true, true, true, &at(tpq, 0.0), None);
+        assert_eq!(cont, (Some(tpq), false));
+        let just_after = steer_seek(true, false, false, &at(1.055 * tpq, 0.0), None);
+        assert_eq!(just_after, (Some(tpq), false));
+        // Within the threshold while settling: the phase is over.
+        let done = steer_seek(false, false, true, &at(tpq, tpq), None);
+        assert_eq!(done, (None, true));
+    }
+
+    /// The late stream start, simulated at block granularity: the audio renders
+    /// `BLOCK` samples per block from wall time 0 (the Start), its output plays
+    /// each sample `latency` later, the clock is at beat k at wall time k / 2
+    /// (120 bpm), and a frame runs every 16 ms with the same decisions as
+    /// `sync_frame`. The seek lands as `Audio::seek_at` makes it land: at the
+    /// playout of the block it applies at.
+    mod sim {
+        use super::*;
+
+        const RATE: f64 = 48_000.0;
+        const BLOCK: usize = 1024;
+        const BPM: f64 = 120.0;
+        const FRAME_S: f64 = 0.016;
+
+        struct Run {
+            /// The playout times of the clicks of beats 0..=BEATS, one per fire.
+            fires: Vec<Vec<f64>>,
+            /// Seeks made in all, and after the phase was over.
+            seeks: usize,
+            seeks_after_done: usize,
+            /// When the settle phase was over (wall time).
+            done_at: Option<f64>,
+        }
+
+        const BEATS: usize = 10;
+
+        fn simulate(latency: f64, seconds: f64) -> Run {
+            let tpq = ticks_per_quarter();
+            let loop_ticks = 64.0 * tpq;
+            let loop_start = 0.0;
+            let playout = |sample: usize| latency + sample as f64 / RATE;
+            let ticks_per_sec = |ratio: f64| tpq * BPM / 60.0 * ratio;
+
+            let blocks = (seconds * RATE / BLOCK as f64).ceil() as usize;
+            let mut cursor = loop_start;
+            let mut ratio = 1.0;
+            let mut settle_until = Some(SETTLE_LIMIT_S);
+            let mut requested = 0u64;
+            let mut applied = 0u64;
+            // The seek in flight: its target and the time it is for.
+            let mut in_flight: Option<(f64, f64)> = None;
+            // The published cursor and its playout time.
+            let mut fires = vec![Vec::new(); BEATS + 1];
+            let (mut seeks, mut seeks_after_done, mut done_at) = (0, 0, None);
+            let mut next_frame = 0.0;
+
+            for b in 0..blocks {
+                let first = b * BLOCK;
+                // The audio applies a seek at the block's start.
+                let mut c = cursor;
+                if let Some((target, at)) = in_flight.take() {
+                    c = target + (playout(first) - at) * ticks_per_sec(ratio);
+                    applied += 1;
+                }
+                // The published cursor: its playout, and the sample's.
+                let published = (c, playout(first));
+                for j in 0..BLOCK {
+                    let sample = first + j;
+                    let next = c + ticks_per_sec(ratio) / RATE;
+                    // The clicks of the beats the cursor crosses in this sample.
+                    let mut k = (c / tpq - 1e-9).ceil();
+                    while k * tpq < next {
+                        if (k as usize) <= BEATS {
+                            fires[k as usize].push(playout(sample));
+                        }
+                        k += 1.0;
+                    }
+                    c = next;
+                }
+                cursor = c;
+
+                // The frames until the next block read the published cursor.
+                let next_block = (first + BLOCK) as f64 / RATE;
+                while next_frame < next_block {
+                    let (cursor_pub, at) = published;
+                    let clock_beats = at * BPM / 60.0;
+                    let target = target_tick(loop_start, clock_beats, loop_ticks);
+                    let step = follow(target, cursor_pub, loop_ticks, BPM, BPM);
+                    let settling = settle_until.is_some_and(|until| next_frame < until);
+                    let steer = Steer {
+                        target,
+                        cursor: cursor_pub,
+                        loop_start,
+                        loop_ticks,
+                        clock_bpm: BPM,
+                    };
+                    let (seek, settled) =
+                        steer_seek(false, requested > applied, settling, &steer, step.seek);
+                    if settled {
+                        settle_until = None;
+                        done_at = Some(next_frame);
+                    }
+                    if let Some(to) = seek {
+                        requested += 1;
+                        in_flight = Some((to, at));
+                        seeks += 1;
+                        if done_at.is_some() {
+                            seeks_after_done += 1;
+                        }
+                    }
+                    ratio = step.ratio;
+                    next_frame += FRAME_S;
+                }
+            }
+            Run { fires, seeks, seeks_after_done, done_at }
+        }
+
+        fn check(latency: f64) {
+            let run = simulate(latency, 6.0);
+            // Beat k's click is due at wall time k / 2 (120 bpm); beat 0's is
+            // late by the output latency, and no beat plays twice or not at all.
+            let mut errors_ms = Vec::new();
+            for (k, fires) in run.fires.iter().enumerate().skip(1) {
+                assert_eq!(fires.len(), 1, "beat {k} fired {} times", fires.len());
+                errors_ms.push((fires[0] - k as f64 / 2.0) * 1000.0);
+            }
+            println!(
+                "latency {} ms: beat 0 at {:.1} ms, errors (ms) {:?}, seeks {}, done at {:?}",
+                latency * 1000.0,
+                run.fires[0][0] * 1000.0,
+                errors_ms.iter().map(|e| (e * 10.0).round() / 10.0).collect::<Vec<_>>(),
+                run.seeks,
+                run.done_at,
+            );
+            assert!(errors_ms[0].abs() < 5.0 && errors_ms[1].abs() < 5.0, "{errors_ms:?}");
+            assert!(errors_ms.iter().all(|e| e.abs() < 5.0), "{errors_ms:?}");
+            assert!(run.seeks >= 1 && run.seeks <= 2, "{} seeks", run.seeks);
+            assert_eq!(run.seeks_after_done, 0);
+            assert!(run.done_at.is_some_and(|t| t < SETTLE_LIMIT_S));
+        }
+
+        #[test]
+        fn a_late_stream_start_at_40_ms_snaps_onto_the_clock_once() {
+            check(0.040);
+        }
+
+        #[test]
+        fn a_late_stream_start_at_90_ms_snaps_onto_the_clock_once() {
+            check(0.090);
+        }
     }
 
     #[test]
