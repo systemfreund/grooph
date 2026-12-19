@@ -134,7 +134,7 @@ impl Grooph {
                 });
             });
         if do_reload {
-            self.stop_transport();
+            self.stop_transport(crate::StopReason::Other);
             // Keep the score and settings: eframe would not save before the reload.
             if let Some(storage) = frame.storage_mut() {
                 eframe::App::save(self, storage);

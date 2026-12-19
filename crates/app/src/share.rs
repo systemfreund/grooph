@@ -60,7 +60,9 @@ impl Grooph {
             (LinkContent::Score(score.clone()), meter)
         };
         SharedLink {
-            bpm: Some(self.tab_playback().bpm),
+            // The score tab's tempo is in its score (its start tempo and
+            // changes); the other pages' is a setting.
+            bpm: (self.document() != Document::Score).then(|| self.page_bpm(self.document())),
             swing: (!swing.is_straight()).then_some(swing),
             content: Some(content),
             click: meter.and_then(|ts| click.custom_for(ts)).cloned(),

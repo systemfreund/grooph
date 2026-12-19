@@ -96,6 +96,10 @@ pub(crate) struct PlaybackState {
     pub(crate) count_in: CountInState,
     /// Tempo the ramp reached in the bar being played; `None` without a ramp.
     pub(crate) ramp_bpm: Option<u32>,
+    /// The ramp tempo last heard: last played on a bar before the score's
+    /// first tempo change, the only bars the ramp scales (#385). What
+    /// "Keep the reached tempo" keeps once the bar being played is a later one.
+    pub(crate) heard_ramp_bpm: Option<u32>,
     /// The gap click silences the bar being played.
     pub(crate) bar_muted: bool,
     /// What it silences there: all of it, or one layer of the metronome
@@ -441,6 +445,9 @@ pub(crate) struct Dialogs {
     pub(crate) delete_drum_map: Option<String>,
     /// Taps of the tap-tempo buttons (tempo picker).
     pub(crate) tap_tempo: TapTempo,
+    /// What the open tempo picker last wrote to the score tab's score, so
+    /// that one opening of it is one undo step (#385).
+    pub(crate) tempo_edit: Option<crate::pickers::TempoEdit>,
     /// A short notice shown for a few seconds (see `Grooph::notify`).
     pub(crate) notice: Option<crate::notice::Notice>,
     /// The voicing picker's rule while it is open (see `Picker::Voicing`).
@@ -453,6 +460,14 @@ pub(crate) struct Dialogs {
 }
 
 impl Dialogs {
+    /// Opens `picker` anew: the BPM picker's edits are a new undo step
+    /// (#385), also after a path that closed a picker without
+    /// [`Self::close_picker`].
+    pub(crate) fn open(&mut self, picker: crate::pickers::Picker) {
+        self.tempo_edit = None;
+        self.picker = Some(picker);
+    }
+
     /// Closes the open picker: the one that opened it comes back. Ends what
     /// lives only while a picker is open (tap tempo, the drum map list's
     /// listening, a pending confirmation).
@@ -463,6 +478,7 @@ impl Dialogs {
         self.picker = self.picker_return.pop();
         self.delete_drum_map = None;
         self.tap_tempo.reset();
+        self.tempo_edit = None;
     }
 }
 

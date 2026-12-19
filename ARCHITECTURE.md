@@ -207,6 +207,13 @@ spread across callers.
   score tab's Rests row picks it.
 - `Beat`, `VoiceBar` and `Measure` compare with `==` including their tuplet groups. Tests that build
   expected beats by hand (without marks) compare `beat::unmarked(..)`.
+- Tempo (#385): a `Score` has a start tempo (`start_bpm`, saved; a score saved without it reads at
+  `DEFAULT_BPM`) and a `Measure` an optional tempo change (`tempo_change`, saved as `"tempo"` only when
+  present, part of `==`). A change holds until the next one; tempos are absolute quarters per minute, 20-300.
+  The rule, kept by every `Score` operation (`keep_tempo_rule`, also after `edit_score` in the app as a
+  backstop for `measures_mut`): bar 1 has no change, and no change equals the change before it. The start
+  tempo is not "the change before": the first change may equal it, and `set_start_bpm` never touches a
+  change. A duplicated or appended bar has none (`without_tempo_change`); `empty_like` keeps it.
 
 ## Rendering pipeline
 
@@ -445,6 +452,11 @@ spread across callers.
   measure. Errors name the place (`Place`: measure and voice). A score with
   no note of the kit on the kit's staff (an empty kit bar) starts with
   `kit`; `format_score` writes it only then.
+  A tempo `♩=96` (read also as `q=96`) may start a bar, before or after its time signature (written after
+  it); in bar 1 it is the start tempo (`parse_score_stated`), elsewhere a change. `format_score` writes the
+  changes, `format_score_with_tempo` the start tempo in bar 1 too: score-tab links (`p=score`) carry it there
+  and no `bpm`. Reading, `bpm` wins over bar 1's `♩=` (after the version 1 conversion), and neither gives
+  `DEFAULT_BPM`. A link with tempo changes opens in the score tab, which it switches on.
 - App links carry drum kit scores in `r` (`grooph_link::is_kit`: the kit's
   staff, its instruments or several voices). `click` and `counter` stay on
   the one line. The MCP server is the metronome only: its link check
@@ -766,12 +778,22 @@ grooph's metronome runs inside AI chats as an
   flash follows the click bar (`PlaybackState::flash_shown`), and timing
   feedback counts any silent bar as silent. Silent bars are not in links and
   not undoable.
-- Tempo ramp: `TempoRamp::bpm_for_bar` from the page's BPM setting; the audio thread
+- Tempo per bar: `ScoreTiming::from_score` takes each bar's tempo (`bpm_in_measure`); its `bpm` (the
+  page's, or the ramp's) plays only the bars before the first change (`follows_start`), so the ramp's
+  `tempo_scale` (`MetronomeSource::tempo_scale`) applies there only and every played tempo stays within
+  20-300. The count-in plays at the first played bar's tempo.
+- Tempo ramp: `TempoRamp::bpm_for_bar` from the page's tempo (`Grooph::page_bpm`: the score tab's is its
+  score's start tempo); the audio thread
   scales ticks per sample, the UI (`metronome_trainer.rs`) uses the same tempo in
   `score_timing()` via `PlaybackState::ramp_bpm` and re-anchors the accuracy
   session on every change. Each page's options sheet has a "Tempo ramp" row
   next to "Silent bars" (`Picker::TempoRamp`); "Keep the reached tempo" sets
-  the tempo of the page that played (`stop_transport`).
+  the tempo of the page that played (`stop_transport` with a `StopReason`): in the score tab the start tempo,
+  as an undo step on a `User` stop, without one on a `PageSwitch`, not at all on `Other`. It keeps the ramp tempo last heard
+  (`heard_ramp_bpm`): that of the last bar before the first tempo change played, never one the ramp reached
+  on later bars, which play their written tempo. Every opening of a picker (`Dialogs::open`) starts a new
+  undo step for the BPM picker. Each page has its
+  own tempo and ramp; the BPM cards show "BPM now" (`played_bar_bpm`) while the bar played differs.
 
 - Metronome tab (`crates/app/src/metronome_view.rs`): its own meter
   (persisted, picked in the tab's bar), separate from the generator's.
@@ -1002,10 +1024,14 @@ grooph's metronome runs inside AI chats as an
   the score tab's meanwhile (a pattern, a new score, a link:
   `replace_score` drops it). Practice's document keeps its rhythm and no pattern. A score
   link of the one line opens on Practice unless shared from the score tab
-  (`opens_on_practice`). The library keeps the score tab's tempo
-  (`PlaybackSettings` of the score tab, whichever page saves), loading sets
-  it, and "Save rhythm" stores Practice's. Only a tempo change in the score
-  tab marks its score unsaved (`ScoreChange::Tempo`). A link's tempo, swing
+  (`opens_on_practice`). The library keeps the score's start tempo in the
+  score (a pattern saved before with `bpm` beside it reads it into the score),
+  loading sets it as part of the one undoable load, and "Save rhythm" stores
+  Practice's. The score tab's tempo is part of its score: changing it (start
+  tempo or a bar's change, `Grooph::edit_score_tempo`) is undoable and marks
+  it unsaved (`ScoreChange::Tempo`); one opening of the BPM picker is one undo
+  step (`Dialogs::tempo_edit`). Practice's and the metronome's tempos are
+  settings (`ScoreChange::Timing`). A link's tempo, swing
   and click go to the page it opens (a tempo-only link: the page shown), and
   a written link carries the open page's values; the embed and the MCP tool
   report the metronome's.
@@ -1126,7 +1152,10 @@ and puts the cursor there. The bar menu (`BarMenu`), from a "⋯" in the top
 right corner of the cursor's bar or a long press (right click) on a bar,
 cleans up (every voice, greyed out where nothing would change; see
 "Clean up"), duplicates, clears (every voice) or deletes it; in the metronome it only
-clears the voice being edited. A modifier's cell is greyed out where it
+clears the voice being edited. In the score tab it offers *Tempo change…* on every bar but bar 1 and
+*Remove tempo change* on a bar with one (`tempo_entries`); both, and a tap on a bar's mark "♩ = 96"
+(`PlacedTempoMark`, drawn left-aligned in the room above the bar, which a row gets only if one of its bars
+has a change), open the BPM picker for that bar (`Picker::BarTempo`). A modifier's cell is greyed out where it
 would change nothing on the cursor's beat (`modifier_applies`, tried on a
 copy of the bar): an accent on a rest, a dot without room, a technique
 without the head or its instrument's. Accent, ghost and dot show the cursor's beat as they
@@ -1224,7 +1253,9 @@ If you add new tools/shortcuts, remember:
   `PERSISTED_STATE_VERSION` with a step in `persist::migrate` (version 4 moved the flat fields of version 3 into
   the groups, `SETTINGS_GROUPS`; version 5 joined the metronome's `click_bars`, `counter_bars`,
   `counter_names` and `metronome_meter` into `metronome`; version 6 copied the shared `playback` group into
-  each page's `metronome_playback`, `practice_playback` and `score_playback`, `persist::split_playback`). The default tempo is `grooph_measure::tempo::DEFAULT_BPM`.
+  each page's `metronome_playback`, `practice_playback` and `score_playback`, `persist::split_playback`;
+  version 7 moved `score_playback.bpm` into the score tab's score as `start_bpm`,
+  `persist::score_tempo_into_score`, and saves `score_playback` without `bpm`, `settings::score_playback`). The default tempo is `grooph_measure::tempo::DEFAULT_BPM`.
 - UI state: `UiShell` (`state.rs`) holds `mode`, `platform` and feature groups only (`Fonts`, `LayoutSettings`,
   `ViewSettings`, `StaffView`, `LibraryUi`, `Dialogs`, `ShellState`, the host and the embed). No new field goes
   directly into `UiShell` or `PlaybackState`: it goes into its feature's group, or a new group.

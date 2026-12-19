@@ -146,7 +146,7 @@ pub struct Grooph {
     pub(crate) chord_style: Option<ChordStyle>,
 }
 
-pub(crate) const PERSISTED_STATE_VERSION: u8 = 6;
+pub(crate) const PERSISTED_STATE_VERSION: u8 = 7;
 
 /// A rhythm document as saved: the same entry for the score tab's and
 /// Practice's.
@@ -233,7 +233,9 @@ pub(crate) struct PersistedState {
     metronome_playback: PlaybackSettings,
     /// Practice's.
     practice_playback: PlaybackSettings,
-    /// The score tab's.
+    /// The score tab's, saved without its tempo: that is the score's start
+    /// tempo (#385).
+    #[serde(with = "settings::score_playback")]
     score_playback: PlaybackSettings,
     generator: GeneratorConfig,
     /// Sounds and volumes (the mixer).
@@ -505,7 +507,7 @@ impl App for Grooph {
         // If we should be playing audio but have no audio engine, try to create it (works after user gesture on iOS)
         if audio_state == PlayerState::Playing && self.playback_ctl.audio.is_none() {
             debug!("Creating audio engine.");
-            self.playback_ctl.audio = grooph_audio::Audio::new(self.tab_playback().bpm);
+            self.playback_ctl.audio = grooph_audio::Audio::new(self.page_bpm(self.document()));
             // A new engine has no chord sink yet: `sync_chord_midi` gives it one.
             self.playback_ctl.midi.output_applied = None;
             self.playback_ctl.midi.drum_applied = None;
@@ -557,7 +559,7 @@ impl App for Grooph {
         // The output went away (e.g. a Bluetooth device): stop, as the next
         // play opens a new one.
         if output_lost {
-            self.stop_transport();
+            self.stop_transport(StopReason::Other);
         }
     }
 
@@ -599,6 +601,18 @@ pub fn web_options() -> eframe::WebOptions {
         options.should_prevent_default = Box::new(|event| !embed::chat_takes(event));
     }
     options
+}
+
+/// Why playback stops, which decides on the Score whether a ramp's reached
+/// tempo is kept (#385).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopReason {
+    /// The user stopped it (play button, Space): kept as an undoable edit.
+    User,
+    /// The page was switched while playing: kept without an undo step.
+    PageSwitch,
+    /// Anything else (a load, a lost output, a calibration): not kept.
+    Other,
 }
 
 impl Grooph {
@@ -669,6 +683,88 @@ impl Grooph {
     /// Tempo being played: the ramp tempo while a ramp runs, else the BPM setting.
     pub(crate) fn current_bpm(&self) -> u32 {
         self.playback_ctl.playback.ramp_bpm.unwrap_or(self.played_bpm())
+    }
+
+    /// The tempo of `doc`'s page: in the Score its score's start tempo,
+    /// else the page's BPM setting (#385).
+    pub(crate) fn page_bpm(&self, doc: Document) -> u32 {
+        match doc {
+            Document::Score => self.editor.docs.score.score.start_bpm(),
+            _ => self.playback_ctl.settings.get(doc).bpm,
+        }
+    }
+
+    /// Set `doc`'s page tempo: in the Score an undoable edit of the start
+    /// tempo ([`ScoreChange::Tempo`]), else the page's setting
+    /// ([`ScoreChange::Timing`]).
+    pub(crate) fn set_page_bpm(&mut self, doc: Document, bpm: u32) {
+        match doc {
+            Document::Score => {
+                self.edit_score_tempo(true, |score| score.set_start_bpm(bpm));
+            }
+            _ => {
+                let settings = self.playback_ctl.settings.get_mut(doc);
+                if settings.bpm != bpm {
+                    settings.bpm = bpm;
+                    self.score_changed(ScoreChange::Timing);
+                }
+            }
+        }
+    }
+
+    /// An edit of the score tab's tempos (its start tempo or a tempo
+    /// change) by `edit`, which tells whether it changed the score: then
+    /// an unsaved change of the score ([`ScoreChange::Tempo`]), with an
+    /// undo step before it if `step`. Whether it changed the score.
+    pub(crate) fn edit_score_tempo(
+        &mut self,
+        step: bool,
+        edit: impl FnOnce(&mut Score) -> bool,
+    ) -> bool {
+        let doc = &mut self.editor.docs.score;
+        let snap = documents::Doc::snapshot(doc);
+        if !edit(&mut doc.score) {
+            return false;
+        }
+        if step {
+            doc.history.push(snap);
+        }
+        self.score_changed(ScoreChange::Tempo);
+        true
+    }
+
+    /// While playing, the tempo of the bar under the heard cursor, ramp
+    /// included ("BPM now"). Built from [`Self::score_timing`], which is at
+    /// the ramp tempo of the bar being played, so it holds for that bar only.
+    pub(crate) fn played_bar_bpm(&self) -> Option<u32> {
+        let (timing, idx) = self.played_bar()?;
+        Some(timing.bpm_in_measure(idx))
+    }
+
+    /// While playing, the timing played and the bar under the heard cursor.
+    fn played_bar(&self) -> Option<(ScoreTiming, grooph_measure::MeasureIdx)> {
+        if self.playback_ctl.transport_state != TransportState::Playing {
+            return None;
+        }
+        let timing = self.score_timing();
+        let tick = timing.wrap_tick(self.playback_ctl.playback.smooth_tick);
+        let idx = timing.measure_at_global_tick(tick);
+        Some((timing, idx))
+    }
+
+    /// Whether the bar being played plays at the ramp's tempo: one before
+    /// the score's first tempo change (#385). Always, without changes.
+    pub(crate) fn ramp_plays_now(&self) -> bool {
+        self.played_bar().is_some_and(|(timing, idx)| timing.follows_start(idx))
+    }
+
+    /// The ramp tempo last heard while playing: the one of the bar being
+    /// played if the ramp scales it, else the last one a bar before the
+    /// first tempo change played at ([`PlaybackState::heard_ramp_bpm`]).
+    /// What "Keep the reached tempo" keeps: never a tempo not heard.
+    pub(crate) fn heard_ramp_bpm(&self) -> Option<u32> {
+        let playback = &self.playback_ctl.playback;
+        if self.ramp_plays_now() { playback.ramp_bpm } else { playback.heard_ramp_bpm }
     }
 
     pub(crate) fn current_measure(&self) -> &Measure {
@@ -825,7 +921,7 @@ impl Grooph {
             let doc = app.editor.doc_mut();
             doc.edit_score(|score| {
                 let last = &score.measures()[score.len() - 1];
-                score.push(last.empty_like(last.time_signature()));
+                score.push(last.empty_like(last.time_signature()).without_tempo_change());
             });
             let cursor = Cursor { measure_idx: doc.score().len() - 1, beat_idx: 0, ..doc.cursor() };
             *doc.cursor_mut() = doc.score().clamp_cursor(cursor);
@@ -847,7 +943,7 @@ impl Grooph {
             let cursor = doc.score().clamp_cursor(doc.cursor());
             doc.edit_score(|score| {
                 let copy = score.measures()[cursor.measure_idx].clone();
-                score.insert(cursor.measure_idx + 1, copy);
+                score.insert(cursor.measure_idx + 1, copy.without_tempo_change());
             });
             *doc.cursor_mut() = Cursor { measure_idx: cursor.measure_idx + 1, ..cursor };
             app.range_follows(|r| Some(r.after_insert(cursor.measure_idx + 1)));
@@ -920,18 +1016,18 @@ impl Grooph {
         });
     }
 
-    /// "Save": if a pattern is active, overwrite its score + tempo in place
+    /// "Save": if a pattern is active, overwrite its score (with its tempo) in place
     /// (keeping id and name); otherwise save a new one (see
     /// [`Self::save_pattern_as`]). Returns the pattern's id.
     /// The library keeps the score tab's score, also when it is saved from
     /// another page.
     pub(crate) fn save_active_pattern(&mut self) -> u64 {
-        // With the score tab's tempo, whichever page it is saved from.
-        let bpm = self.playback_ctl.settings.score.bpm;
+        // The score carries the score tab's tempo, whichever page it is
+        // saved from.
         let doc = &mut self.editor.docs.score;
         match doc.active_pattern_id {
             Some(id) if self.editor.library.contains(id) => {
-                self.editor.library.update(id, doc.score.clone(), bpm);
+                self.editor.library.update(id, doc.score.clone());
                 doc.dirty = false;
                 id
             }
@@ -943,10 +1039,9 @@ impl Grooph {
     /// "Pattern N" and make it the active pattern.
     pub(crate) fn save_pattern_as(&mut self) -> u64 {
         let doc = &mut self.editor.docs.score;
-        let bpm = self.playback_ctl.settings.score.bpm;
         let names = self.editor.library.patterns.iter().map(|p| p.name.as_str());
         let name = library::next_default_name("Pattern", names);
-        let id = self.editor.library.add(name, doc.score.clone(), bpm);
+        let id = self.editor.library.add(name, doc.score.clone());
         doc.active_pattern_id = Some(id);
         doc.dirty = false;
         id
@@ -956,10 +1051,11 @@ impl Grooph {
     /// with Practice's tempo. Practice's document stays a generator rhythm
     /// without a pattern. Returns the pattern's id.
     fn add_practice_pattern(&mut self) -> u64 {
-        let bpm = self.playback_ctl.settings.practice.bpm;
+        let mut score = self.editor.docs.practice.score.clone();
+        score.set_start_bpm(self.playback_ctl.settings.practice.bpm);
         let names = self.editor.library.patterns.iter().map(|p| p.name.as_str());
         let name = library::next_default_name("Pattern", names);
-        self.editor.library.add(name, self.editor.docs.practice.score.clone(), bpm)
+        self.editor.library.add(name, score)
     }
 
     /// "Save rhythm" on the practice page, and "Save as new" in the library
@@ -1004,12 +1100,11 @@ impl Grooph {
         }
     }
 
-    /// Replace the score tab's score + tempo with the saved pattern `id`,
-    /// and show the score tab: every pattern opens there, on either staff,
-    /// also while that tab is hidden (it shows in the tab bar then). The
-    /// score swap is undoable; the tempo change is applied directly (tempo
-    /// is not part of the undo snapshot). Transport is stopped so playback
-    /// restarts cleanly.
+    /// Replace the score tab's score, its tempo with it, with the saved
+    /// pattern `id`, and show the score tab: every pattern opens there, on
+    /// either staff, also while that tab is hidden (it shows in the tab bar
+    /// then). The load is one undoable step. Transport is stopped so
+    /// playback restarts cleanly.
     pub(crate) fn load_pattern(&mut self, id: u64) {
         let Some(pattern) = self.editor.library.get(id) else {
             return;
@@ -1017,12 +1112,10 @@ impl Grooph {
         let mut score = pattern.score.clone();
         // A drum struck by two voices at once is a change to save.
         let undoubled = score.undouble_instruments();
-        let bpm = pattern.bpm;
 
-        self.stop_transport();
+        self.stop_transport(StopReason::Other);
         self.show_document(Document::Score);
         self.replace_score(score, Origin::Pattern { id, undoubled });
-        self.playback_ctl.settings.score.bpm = bpm;
         self.show_loaded_pattern();
     }
 
@@ -1085,16 +1178,30 @@ impl Grooph {
         // (on Practice if shared from there, or while the score tab is
         // hidden), a generator link on Practice,
         // a metronome link on the metronome, with its meter and click bar.
-        let replaces_rhythm =
-            matches!(link.content, Some(LinkContent::Score(_) | LinkContent::Generator { .. }));
         let shares_score = matches!(link.content, Some(LinkContent::Score(_)));
+        // A score with tempo changes opens in the score tab, also while it
+        // is hidden: Practice never has any (#385).
+        if matches!(&link.content, Some(LinkContent::Score(s)) if s.has_tempo_changes()) {
+            self.ui.view.show_score_tab = true;
+        }
+        // The tempo of the page the link opens; a score tab's is in its
+        // score already.
+        let tempo_of = match &link.content {
+            Some(LinkContent::Score(_)) if self.opens_on_practice(&link) => {
+                Some(Document::Practice)
+            }
+            Some(LinkContent::Score(_)) => None,
+            Some(LinkContent::Generator { .. }) => Some(Document::Practice),
+            Some(LinkContent::Metronome(_)) => Some(Document::Metronome),
+            None => Some(self.document()),
+        };
         match link.content {
             Some(LinkContent::Score(score)) if self.opens_on_practice(&link) => {
                 self.replace_practice_from_link(score);
             }
             Some(LinkContent::Score(score)) => self.replace_score_from_link(score),
             Some(LinkContent::Metronome(ts)) => {
-                self.stop_transport();
+                self.stop_transport(StopReason::Other);
                 // The meter plays the link's counter rhythm, or none; a
                 // `poly` link's as picked in the app.
                 self.set_metronome_clicks(ts, link.poly, link.counter.clone());
@@ -1104,7 +1211,7 @@ impl Grooph {
                 self.ui.mode = Mode::Playback;
             }
             Some(LinkContent::Generator { settings, seed }) => {
-                self.stop_transport();
+                self.stop_transport(StopReason::Other);
                 self.show_document(Document::Practice);
                 self.editor.generator.config.settings = GeneratorSettings {
                     custom_patterns: self.editor.generator.config.settings.custom_patterns,
@@ -1115,18 +1222,10 @@ impl Grooph {
             }
             None => {}
         }
-        if let Some(bpm) = link.bpm
-            && bpm != self.tab_playback().bpm
-        {
-            self.tab_playback_mut().bpm = bpm;
-            // A rhythm from the link is clean (see `Origin::Link`);
-            // otherwise the tempo is a change of the saved score, as in the
-            // BPM picker.
-            self.score_changed(if replaces_rhythm {
-                ScoreChange::Timing
-            } else {
-                ScoreChange::Tempo
-            });
+        // In the score tab an undoable edit of its start tempo, as in the
+        // BPM picker; elsewhere the page's setting.
+        if let (Some(bpm), Some(doc)) = (link.bpm, tempo_of) {
+            self.set_page_bpm(doc, bpm);
         }
         if let Some(swing) = link.swing {
             self.tab_playback_mut().swing = swing;
@@ -1161,6 +1260,10 @@ impl Grooph {
     /// not open on a page the user does not have, nor ask about that page's
     /// unsaved changes.
     fn opens_on_practice(&self, link: &SharedLink) -> bool {
+        // One with tempo changes opens in the score tab, which it shows.
+        if matches!(&link.content, Some(LinkContent::Score(s)) if s.has_tempo_changes()) {
+            return false;
+        }
         !self.ui.view.show_score_tab
             || (!link.score_tab
                 && matches!(&link.content, Some(LinkContent::Score(s)) if s.staff == grooph_measure::StaffKind::Line))
@@ -1172,7 +1275,7 @@ impl Grooph {
         // A kit score link opens here while the score tab is hidden.
         score.voicing = score.derive_voicing(grooph_measure::Voicing::default());
         let undoubled = score.undouble_instruments();
-        self.stop_transport();
+        self.stop_transport(StopReason::Other);
         self.show_document(Document::Practice);
         self.replace_score(score, Origin::Link { undoubled });
         self.ui.dialogs.picker = None;
@@ -1183,7 +1286,7 @@ impl Grooph {
         // The link has no rule; the content shows it.
         score.voicing = score.derive_voicing(grooph_measure::Voicing::default());
         let undoubled = score.undouble_instruments();
-        self.stop_transport();
+        self.stop_transport(StopReason::Other);
         self.show_document(Document::Score);
         self.replace_score(score, Origin::Link { undoubled });
         self.show_loaded_pattern();
@@ -1260,7 +1363,7 @@ impl Grooph {
                 self.playback_ctl.play_along.calibration = None;
             } else {
                 // Cancel.
-                self.stop_transport();
+                self.stop_transport(StopReason::Other);
             }
             return true;
         }
@@ -1304,7 +1407,7 @@ impl Grooph {
     /// device, as the web page does when its tab is hidden, and of the
     /// microphone, which no frame would close while hidden.
     pub fn hidden(&mut self) {
-        self.stop_transport();
+        self.stop_transport(StopReason::Other);
         self.playback_ctl.audio = None;
         self.playback_ctl.mic.input = None;
     }
@@ -1377,18 +1480,35 @@ impl Grooph {
         }
     }
 
-    fn stop_transport(&mut self) {
+    /// Stop playing. With "keep the reached tempo", `reason` decides what
+    /// the Score keeps (#385); Practice and the Metronome keep it always.
+    fn stop_transport(&mut self, reason: StopReason) {
         if self.playback_ctl.transport_state == TransportState::Stopped {
             return;
         }
+        // Asked while still playing: the bar being played.
+        let heard = self.heard_ramp_bpm();
         self.playback_ctl.transport_state = TransportState::Stopped;
+        let doc = self.editor.document;
         if self.tab_playback().tempo_ramp.keep_reached
-            && let Some(bpm) = self.playback_ctl.playback.ramp_bpm
-            && bpm != self.tab_playback().bpm
+            && let Some(bpm) = heard
+            && bpm != self.page_bpm(doc)
             && self.playback_ctl.play_along.calibration.is_none()
         {
-            self.tab_playback_mut().bpm = bpm;
-            self.score_changed(ScoreChange::Tempo);
+            match (doc, reason) {
+                // The score's start tempo: an undoable edit when the user
+                // stops, kept without a step of its own on a page switch,
+                // and not at all otherwise.
+                (Document::Score, StopReason::User) => {
+                    self.edit_score_tempo(true, |score| score.set_start_bpm(bpm));
+                }
+                (Document::Score, StopReason::PageSwitch) => {
+                    self.edit_score_tempo(false, |score| score.set_start_bpm(bpm));
+                }
+                (Document::Score, StopReason::Other) => {}
+                // Practice's and the metronome's setting, whatever stopped.
+                (_, _) => self.set_page_bpm(doc, bpm),
+            }
         }
         if self.playback_ctl.play_along.calibration.is_some() {
             self.playback_ctl.accuracy.tracker.discard_session();
@@ -1406,7 +1526,7 @@ impl Grooph {
     pub fn toggle_playback(&mut self) {
         match self.playback_ctl.transport_state {
             TransportState::Stopped => self.start_playback(),
-            TransportState::Playing => self.stop_transport(),
+            TransportState::Playing => self.stop_transport(StopReason::User),
         }
         info!("Toggle playback: {:?}", self.playback_ctl.transport_state);
     }
@@ -2117,8 +2237,9 @@ mod tests {
         app.editor.generator.config.endless = true;
         app.select_tab(Tab::Score);
         app.edit_page();
+        // The score tab's tempo is its score's (#385).
+        app.editor.docs.score.score.set_start_bpm(240);
         let score = format!("{:?}", app.editor.doc().score());
-        app.tab_playback_mut().bpm = 240;
         app.start_playback();
         // Also past the last bar and behind the More screen opened from Edit.
         let mut time = 0.0;
@@ -2441,9 +2562,9 @@ mod tests {
         let mut app = Grooph::new(&cc);
         app.ui.view.show_score_tab = true;
         // A rhythm of the one line, as saved before the score tab wrote them.
-        let old = app.editor.library.add("Old".into(), parse_score("4/4 h h").unwrap(), 90);
+        let old = app.editor.library.add("Old".into(), parse_score("4/4 h h").unwrap());
         let groove = parse_score("kit 4/4 H:q S-H:q H:q S-H:q ; K:h K:h").unwrap();
-        let groove = app.editor.library.add("Groove".into(), groove, 100);
+        let groove = app.editor.library.add("Groove".into(), groove);
         for (id, rhythm) in [(old, "4/4 h h"), (groove, "4/4 H:q S-H:q H:q S-H:q ; K:h K:h")] {
             app.select_tab(Tab::Practice);
             let practice_before = format_score(&app.editor.docs.practice.score).unwrap();
@@ -2508,7 +2629,7 @@ mod tests {
         for show_score_tab in [false, true] {
             let mut app = practice_app(false);
             app.ui.view.show_score_tab = show_score_tab;
-            app.editor.library.add("Pattern 1".into(), app.editor.docs.score.score.clone(), 80);
+            app.editor.library.add("Pattern 1".into(), app.editor.docs.score.score.clone());
             app.start_playback();
             app.request_save_practice_rhythm(2.0);
             // One new pattern, Practice's rhythm at the current tempo.
@@ -2517,7 +2638,7 @@ mod tests {
             let saved = app.editor.library.get(id).unwrap();
             assert_eq!(saved.name, "Pattern 2");
             assert_eq!(text_of(&saved.score), "4/4 e e q h");
-            assert_eq!(saved.bpm, 97);
+            assert_eq!(saved.score.start_bpm(), 97);
             // The library on its rhythms, with the name to type, over
             // Practice.
             assert_eq!(app.ui.dialogs.picker, Some(Picker::Library));
@@ -2618,7 +2739,7 @@ mod tests {
 
         // Another pattern, or a score link.
         let mut app = practice_app(false);
-        let other = app.editor.library.add("Other".into(), app.editor.docs.score.score.clone(), 90);
+        let other = app.editor.library.add("Other".into(), app.editor.docs.score.score.clone());
         app.save_practice_rhythm(1.0);
         app.request_load_pattern(other);
         app.open_practice_save();
@@ -3144,7 +3265,8 @@ mod tests {
             let cc = crate::test_support::creation_context(eframe::egui::Context::default());
             let mut app = Grooph::new(&cc);
             app.select_tab(page);
-            app.tab_playback_mut().bpm = 133;
+            let doc = app.document();
+            app.set_page_bpm(doc, 133);
             app.tab_playback_mut().swing =
                 Swing { unit: grooph_measure::swing::SwingUnit::Eighths, percent: 66 };
             app.editor.generator.config.endless = true;
@@ -3182,7 +3304,12 @@ mod tests {
                 Document::Practice => saved.practice_playback,
                 Document::Score => saved.score_playback,
             };
-            assert_eq!(saved_playback.bpm, 133);
+            // The score tab's tempo is saved in its score (#385).
+            let saved_bpm = match document {
+                Document::Score => saved.score_doc.score.start_bpm(),
+                _ => saved_playback.bpm,
+            };
+            assert_eq!(saved_bpm, 133);
             assert_eq!(
                 saved_playback.swing,
                 Swing { unit: grooph_measure::swing::SwingUnit::Eighths, percent: 66 }
@@ -3192,7 +3319,7 @@ mod tests {
                 format!("{:?}", app.editor.docs.score.score)
             );
             // Cancelled: nothing to put back.
-            app.stop_transport();
+            app.stop_transport(super::StopReason::Other);
             assert!(!app.calibrating());
             assert_eq!(user_state(&app), before, "{page:?}");
             assert_eq!(app.played_bpm(), 133);
@@ -3321,28 +3448,537 @@ mod tests {
         }
     }
 
+    /// An app on `tab` whose ramp keeps the reached tempo, played and
+    /// ramped up to 150 from 100.
+    fn ramped_to_150(tab: Tab) -> super::Grooph {
+        let cc = crate::test_support::creation_context(eframe::egui::Context::default());
+        let mut app = super::Grooph::new(&cc);
+        app.ui.view.show_score_tab = true;
+        app.select_tab(tab);
+        app.set_page_bpm(app.document(), 100);
+        let ramp = &mut app.tab_playback_mut().tempo_ramp;
+        (ramp.enabled, ramp.keep_reached) = (true, true);
+        app.start_playback();
+        app.playback_ctl.playback.ramp_bpm = Some(150);
+        app
+    }
+
+    /// The tempo of each page: Metronome, Practice, Score.
+    fn page_bpms(app: &super::Grooph) -> [u32; 3] {
+        [Document::Metronome, Document::Practice, Document::Score].map(|doc| app.page_bpm(doc))
+    }
+
     #[test]
-    fn the_reached_tempo_is_kept_on_its_own_page() {
-        use super::Grooph;
+    fn the_reached_tempo_is_kept_on_its_own_page_the_scores_as_one_undo_step() {
+        use super::StopReason;
         for tab in [Tab::Metronome, Tab::Practice, Tab::Score] {
-            let cc = crate::test_support::creation_context(eframe::egui::Context::default());
-            let mut app = Grooph::new(&cc);
-            app.select_tab(tab);
-            let ramp = &mut app.tab_playback_mut().tempo_ramp;
-            (ramp.enabled, ramp.keep_reached) = (true, true);
-            let before = app.playback_ctl.settings;
-            app.start_playback();
-            app.playback_ctl.playback.ramp_bpm = Some(150);
-            app.stop_transport();
-            let after = app.playback_ctl.settings;
+            let mut app = ramped_to_150(tab);
             let doc = app.document();
-            assert_eq!(after.get(doc).bpm, 150, "{tab:?}");
-            for other in [Document::Metronome, Document::Practice, Document::Score] {
-                if other != doc {
-                    assert_eq!(after.get(other), before.get(other), "{tab:?}: {other:?}");
-                }
+            let before = page_bpms(&app);
+            let pushed = app.editor.docs.score.history.pushed();
+            app.stop_transport(StopReason::User);
+            let after = page_bpms(&app);
+            for (i, other) in
+                [Document::Metronome, Document::Practice, Document::Score].iter().enumerate()
+            {
+                let want = if *other == doc { 150 } else { before[i] };
+                assert_eq!(after[i], want, "{tab:?}: {other:?}");
+            }
+            if doc == Document::Score {
+                assert_eq!(app.editor.docs.score.score.start_bpm(), 150);
+                assert_eq!(app.editor.docs.score.history.pushed(), pushed + 1);
+                app.undo();
+                assert_eq!(app.editor.docs.score.score.start_bpm(), 100);
+            } else {
+                assert_eq!(app.playback_ctl.settings.get(doc).bpm, 150, "{tab:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_page_switch_keeps_the_scores_reached_tempo_without_an_undo_step() {
+        let mut app = ramped_to_150(Tab::Score);
+        app.editor.docs.score.dirty = false;
+        let pushed = app.editor.docs.score.history.pushed();
+        app.select_tab(Tab::Practice);
+        assert_eq!(app.editor.docs.score.score.start_bpm(), 150);
+        assert_eq!(app.editor.docs.score.history.pushed(), pushed);
+        assert!(app.editor.docs.score.dirty);
+    }
+
+    #[test]
+    fn a_lost_output_leaves_the_scores_start_tempo_and_history_alone() {
+        let mut app = ramped_to_150(Tab::Score);
+        let pushed = app.editor.docs.score.history.pushed();
+        app.stop_transport(super::StopReason::Other);
+        assert_eq!(app.editor.docs.score.score.start_bpm(), 100);
+        assert_eq!(app.editor.docs.score.history.pushed(), pushed);
+    }
+
+    #[test]
+    fn undoing_the_edit_before_a_page_switch_also_takes_back_the_reached_tempo() {
+        let mut app = ramped_to_150(Tab::Score);
+        app.stop_transport(super::StopReason::Other);
+        app.duplicate_current_measure();
+        let bars = app.editor.docs.score.score.len();
+        app.start_playback();
+        app.playback_ctl.playback.ramp_bpm = Some(150);
+        app.select_tab(Tab::Practice);
+        assert_eq!(app.editor.docs.score.score.start_bpm(), 150);
+        app.select_tab(Tab::Score);
+        app.undo();
+        assert_eq!(app.editor.docs.score.score.len(), bars - 1);
+        assert_eq!(app.editor.docs.score.score.start_bpm(), 100);
+    }
+
+    #[test]
+    fn law_stop_reason_decides_score_tempo_over_random_ramps() {
+        use super::StopReason;
+        let mut rng = grooph_measure::generator::Rng::new(385);
+        for _ in 0..12 {
+            let reached = 21 + rng.below(279) as u32;
+            let reason =
+                [StopReason::User, StopReason::PageSwitch, StopReason::Other][rng.below(3)];
+            let mut app = ramped_to_150(Tab::Score);
+            app.playback_ctl.playback.ramp_bpm = Some(reached);
+            let pushed = app.editor.docs.score.history.pushed();
+            match reason {
+                StopReason::PageSwitch => app.select_tab(Tab::Practice),
+                _ => app.stop_transport(reason),
+            }
+            let (want, steps) = match reason {
+                StopReason::User => (reached, u64::from(reached != 100)),
+                StopReason::PageSwitch => (reached, 0),
+                StopReason::Other => (100, 0),
+            };
+            let score = &app.editor.docs.score;
+            assert_eq!(score.score.start_bpm(), want, "{reason:?} at {reached}");
+            assert_eq!(score.history.pushed(), pushed + steps, "{reason:?} at {reached}");
+        }
+    }
+
+    /// Departure from the plan, after the review: "Keep the reached tempo"
+    /// keeps the ramp tempo last heard, the one of the last bar before the
+    /// first tempo change played (`Grooph::heard_ramp_bpm`), never one the
+    /// ramp reached on later bars, which play their written tempo. The laws
+    /// stop-reason-decides-score-tempo and practice-metronome-stop-keeps-reached
+    /// over the inputs it changes: the bar being played and the tempo heard
+    /// before it.
+    #[test]
+    fn law_stop_reason_decides_score_tempo_keeping_only_a_heard_ramp_tempo() {
+        use super::StopReason;
+        use grooph_measure::notation::parse_score;
+        let mut rng = grooph_measure::generator::Rng::new(0x3850);
+        let random_bpm = |rng: &mut grooph_measure::generator::Rng| 21 + rng.below(279) as u32;
+        for _ in 0..40 {
+            let reason =
+                [StopReason::User, StopReason::PageSwitch, StopReason::Other][rng.below(3)];
+            let mut app = ramped_to_150(Tab::Score);
+            // Bars 1-2 at the start tempo 100, bars 3-4 at their written 160.
+            let mut score = parse_score("4/4 h h | h h | ♩=160 h h | h h").unwrap();
+            score.set_start_bpm(100);
+            app.editor.docs.score.score = score;
+            let reached = random_bpm(&mut rng);
+            let earlier = [None, Some(random_bpm(&mut rng))][rng.below(2)];
+            let bar = rng.below(4);
+            app.playback_ctl.playback.ramp_bpm = Some(reached);
+            app.playback_ctl.playback.heard_ramp_bpm = earlier;
+            let tick = app.score_timing().measure_start_tick(bar) as f64 + 1.0;
+            app.playback_ctl.playback.smooth_tick = tick;
+            let heard = if bar < 2 { Some(reached) } else { earlier };
+            assert_eq!(app.heard_ramp_bpm(), heard, "bar {bar}");
+            let pushed = app.editor.docs.score.history.pushed();
+            match reason {
+                StopReason::PageSwitch => app.select_tab(Tab::Practice),
+                _ => app.stop_transport(reason),
+            }
+            let kept = heard.filter(|_| reason != StopReason::Other);
+            let want = kept.unwrap_or(100);
+            let steps = u64::from(reason == StopReason::User && want != 100);
+            let doc = &app.editor.docs.score;
+            assert_eq!(doc.score.start_bpm(), want, "{reason:?} bar {bar} {heard:?}");
+            assert_eq!(doc.history.pushed(), pushed + steps, "{reason:?} bar {bar}");
+            assert_eq!(doc.score.tempo_change(2), Some(160));
+        }
+        // Practice and the metronome have no changes: every bar is heard
+        // at the ramp tempo, and every stop keeps it.
+        for tab in [Tab::Practice, Tab::Metronome] {
+            for _ in 0..10 {
+                let mut app = ramped_to_150(tab);
+                let reached = random_bpm(&mut rng);
+                app.playback_ctl.playback.ramp_bpm = Some(reached);
+                let bars = app.score_timing().measure_count();
+                let tick = app.score_timing().measure_start_tick(rng.below(bars)) as f64;
+                app.playback_ctl.playback.smooth_tick = tick;
+                assert_eq!(app.heard_ramp_bpm(), Some(reached));
+                app.stop_transport(StopReason::Other);
+                assert_eq!(app.page_bpm(app.document()), reached, "{tab:?}");
+            }
+        }
+        // The trainer notes the tempo heard on a start bar only.
+        let mut app = ramped_to_150(Tab::Score);
+        let mut score = parse_score("4/4 h h | ♩=160 h h").unwrap();
+        score.set_start_bpm(100);
+        app.editor.docs.score.score = score;
+        app.playback_ctl.playback.heard_ramp_bpm = None;
+        let second = app.score_timing().measure_start_tick(1) as f64 + 1.0;
+        app.playback_ctl.playback.smooth_tick = second;
+        app.update_metronome_trainer();
+        assert_eq!(app.playback_ctl.playback.heard_ramp_bpm, None);
+        app.playback_ctl.playback.smooth_tick = 1.0;
+        app.update_metronome_trainer();
+        assert_eq!(app.playback_ctl.playback.heard_ramp_bpm, Some(100));
+    }
+
+    #[test]
+    fn law_practice_metronome_stop_keeps_reached_over_every_reason() {
+        use super::StopReason;
+        let mut rng = grooph_measure::generator::Rng::new(0x385);
+        for tab in [Tab::Practice, Tab::Metronome] {
+            for reason in [StopReason::User, StopReason::PageSwitch, StopReason::Other] {
+                let reached = 21 + rng.below(279) as u32;
+                let cc = crate::test_support::creation_context(eframe::egui::Context::default());
+                let mut app = super::Grooph::new(&cc);
+                app.select_tab(tab);
+                let ramp = &mut app.tab_playback_mut().tempo_ramp;
+                (ramp.enabled, ramp.keep_reached) = (true, true);
+                let doc = app.document();
+                app.start_playback();
+                app.playback_ctl.playback.ramp_bpm = Some(reached);
+                app.stop_transport(reason);
+                assert_eq!(app.playback_ctl.settings.get(doc).bpm, reached, "{tab:?} {reason:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn law_pageswitch_undone_with_previous_edit_over_random_tempos() {
+        let mut rng = grooph_measure::generator::Rng::new(0x3851);
+        for _ in 0..8 {
+            let reached = 21 + rng.below(279) as u32;
+            let mut app = ramped_to_150(Tab::Score);
+            app.stop_transport(super::StopReason::Other);
+            app.duplicate_current_measure();
+            app.start_playback();
+            app.playback_ctl.playback.ramp_bpm = Some(reached);
+            app.select_tab(Tab::Practice);
+            app.select_tab(Tab::Score);
+            app.undo();
+            assert_eq!(app.editor.docs.score.score.start_bpm(), 100, "{reached}");
+        }
+    }
+
+    #[test]
+    fn law_per_page_tempo_independent_over_random_edits() {
+        let cc = crate::test_support::creation_context(eframe::egui::Context::default());
+        let mut app = super::Grooph::new(&cc);
+        app.ui.view.show_score_tab = true;
+        let docs = [Document::Metronome, Document::Practice, Document::Score];
+        let mut rng = grooph_measure::generator::Rng::new(385);
+        for _ in 0..30 {
+            let i = rng.below(3);
+            let doc = docs[i];
+            let before = page_bpms(&app);
+            let ramps = docs.map(|d| app.playback_ctl.settings.get(d).tempo_ramp);
+            if rng.chance(0.5) {
+                let bpm = 20 + rng.below(281) as u32;
+                app.set_page_bpm(doc, bpm);
+                assert_eq!(app.page_bpm(doc), bpm);
+            } else {
+                app.playback_ctl.settings.get_mut(doc).tempo_ramp.target_bpm =
+                    20 + rng.below(281) as u32;
+            }
+            let after = page_bpms(&app);
+            for j in (0..3).filter(|&j| j != i) {
+                assert_eq!(after[j], before[j], "{doc:?} changed {:?}", docs[j]);
+                assert_eq!(app.playback_ctl.settings.get(docs[j]).tempo_ramp, ramps[j]);
+            }
+        }
+    }
+
+    /// Departure from the plan: the score tab's settings keep a `bpm` field
+    /// (`PlaybackSettings`), unused. The law per-page-tempo-independent over
+    /// the states it changes: whatever that field holds, the score tab's
+    /// tempo is its start tempo, and the other pages' tempos stay.
+    #[test]
+    fn law_per_page_tempo_independent_whatever_the_score_settings_bpm() {
+        let cc = crate::test_support::creation_context(eframe::egui::Context::default());
+        let mut app = super::Grooph::new(&cc);
+        app.ui.view.show_score_tab = true;
+        app.select_tab(Tab::Score);
+        let mut rng = grooph_measure::generator::Rng::new(0x385);
+        for _ in 0..30 {
+            let [unused, start, practice, metronome] = [0; 4].map(|_| 20 + rng.below(281) as u32);
+            app.set_page_bpm(Document::Score, start);
+            app.set_page_bpm(Document::Practice, practice);
+            app.set_page_bpm(Document::Metronome, metronome);
+            app.playback_ctl.settings.score.bpm = unused;
+            assert_eq!(page_bpms(&app), [metronome, practice, start], "{unused}");
+            assert_eq!(app.played_bpm(), start, "{unused}");
+            assert_eq!(app.score_timing().bpm_in_measure(0), start, "{unused}");
+            assert_eq!(app.shared_link().bpm, None);
+            let saved = PersistedState::from_app(&app);
+            assert_eq!(saved.score_doc.score.start_bpm(), start, "{unused}");
+        }
+    }
+
+    #[test]
+    fn several_moves_in_one_opening_of_the_bpm_picker_undo_in_one_step() {
+        let mut app = ramped_to_150(Tab::Score);
+        app.stop_transport(super::StopReason::Other);
+        app.editor.docs.score.dirty = false;
+        let pushed = app.editor.docs.score.history.pushed();
+        app.ui.dialogs.picker = Some(crate::pickers::Picker::Bpm);
+        for bpm in [101, 102, 107, 96] {
+            app.pick_tempo(bpm);
+            assert_eq!(app.editor.docs.score.score.start_bpm(), bpm);
+        }
+        app.ui.dialogs.close_picker();
+        assert_eq!(app.editor.docs.score.history.pushed(), pushed + 1);
+        assert!(app.editor.docs.score.dirty);
+        app.undo();
+        assert_eq!(app.editor.docs.score.score.start_bpm(), 100);
+    }
+
+    #[test]
+    fn opening_and_closing_the_bpm_picker_without_a_change_adds_no_step() {
+        let mut app = ramped_to_150(Tab::Score);
+        app.stop_transport(super::StopReason::Other);
+        let pushed = app.editor.docs.score.history.pushed();
+        app.ui.dialogs.picker = Some(crate::pickers::Picker::Bpm);
+        app.pick_tempo(100);
+        app.ui.dialogs.close_picker();
+        assert_eq!(app.editor.docs.score.history.pushed(), pushed);
+    }
+
+    /// Departure from the plan, after the review: every opening of a picker
+    /// (`Dialogs::open`) starts a new undo step for the BPM picker, also
+    /// after a path that closed a picker with `picker = None`, which leaves
+    /// the last opening's state behind. The law one-undo-step-per-picker-opening
+    /// over the inputs it changes: openings after such a close.
+    #[test]
+    fn law_one_undo_step_per_picker_opening_after_any_close() {
+        let mut rng = grooph_measure::generator::Rng::new(0x385f);
+        let mut app = ramped_to_150(Tab::Score);
+        app.stop_transport(super::StopReason::Other);
+        for _ in 0..30 {
+            let before = app.editor.docs.score.score.start_bpm();
+            let pushed = app.editor.docs.score.history.pushed();
+            app.ui.dialogs.open(crate::pickers::Picker::Bpm);
+            // At times the stale tempo first: the value the last opening wrote.
+            let mut moves: Vec<u32> =
+                (0..rng.below(4)).map(|_| 20 + rng.below(281) as u32).collect();
+            if rng.chance(0.5) {
+                moves.insert(0, before);
+            }
+            for &bpm in &moves {
+                app.pick_tempo(bpm);
+            }
+            if rng.chance(0.5) {
+                app.ui.dialogs.close_picker();
+            } else {
+                // As `new_score`, a load or a link close it.
+                app.ui.dialogs.picker = None;
+            }
+            let changed = moves.iter().any(|&b| b != before);
+            assert_eq!(
+                app.editor.docs.score.history.pushed(),
+                pushed + u64::from(changed),
+                "{moves:?}"
+            );
+            if changed {
+                let reached = app.editor.docs.score.score.start_bpm();
+                app.undo();
+                assert_eq!(app.editor.docs.score.score.start_bpm(), before, "{moves:?}");
+                app.redo();
+                assert_eq!(app.editor.docs.score.score.start_bpm(), reached, "{moves:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn law_one_undo_step_per_picker_opening_over_random_moves() {
+        let mut rng = grooph_measure::generator::Rng::new(385);
+        let mut app = ramped_to_150(Tab::Score);
+        app.stop_transport(super::StopReason::Other);
+        for _ in 0..20 {
+            let before = app.editor.docs.score.score.start_bpm();
+            let pushed = app.editor.docs.score.history.pushed();
+            app.ui.dialogs.picker = Some(crate::pickers::Picker::Bpm);
+            let moves: Vec<u32> = (0..rng.below(5)).map(|_| 20 + rng.below(281) as u32).collect();
+            for &bpm in &moves {
+                app.pick_tempo(bpm);
+            }
+            app.ui.dialogs.close_picker();
+            let changed =
+                moves.last().is_some_and(|&b| b != before) || moves.iter().any(|&b| b != before);
+            assert_eq!(
+                app.editor.docs.score.history.pushed(),
+                pushed + u64::from(changed),
+                "{moves:?}"
+            );
+            if changed {
+                let reached = app.editor.docs.score.score.start_bpm();
+                app.undo();
+                assert_eq!(app.editor.docs.score.score.start_bpm(), before, "{moves:?}");
+                app.redo();
+                assert_eq!(app.editor.docs.score.score.start_bpm(), reached, "{moves:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn law_undo_redo_replays_tempo_over_random_edits() {
+        let mut rng = grooph_measure::generator::Rng::new(0x385);
+        let mut app = ramped_to_150(Tab::Score);
+        app.stop_transport(super::StopReason::Other);
+        for _ in 0..3 {
+            app.push_measure();
+        }
+        for _ in 0..20 {
+            let bar = 1 + rng.below(3);
+            let bpm = 20 + rng.below(281) as u32;
+            let before = format!("{:?}", app.editor.docs.score.score);
+            let edited = if rng.chance(0.5) {
+                app.set_page_bpm(Document::Score, bpm);
+                true
+            } else {
+                app.with_undo_snapshot(|app| {
+                    app.editor
+                        .doc_mut()
+                        .edit_score(|s| s.set_tempo_change(bar, rng.chance(0.7).then_some(bpm)))
+                        .unwrap_or(false)
+                })
+            };
+            let after = app.editor.docs.score.score.clone();
+            if !edited || format!("{after:?}") == before {
+                continue;
+            }
+            app.undo();
+            assert_eq!(format!("{:?}", app.editor.docs.score.score), before);
+            app.redo();
+            let redone = &app.editor.docs.score.score;
+            assert_eq!(format!("{redone:?}"), format!("{after:?}"));
+            assert_eq!(redone.start_bpm(), after.start_bpm());
+            assert_eq!(
+                (0..redone.len()).map(|i| redone.tempo_change(i)).collect::<Vec<_>>(),
+                (0..after.len()).map(|i| after.tempo_change(i)).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// An app showing the Score tab with `text` as its score.
+    fn score_app(text: &str) -> super::Grooph {
+        let cc = crate::test_support::creation_context(eframe::egui::Context::default());
+        let mut app = super::Grooph::new(&cc);
+        app.ui.view.show_score_tab = true;
+        app.select_tab(Tab::Score);
+        let score = grooph_measure::notation::parse_score(text).unwrap();
+        app.replace_score(score, crate::score_change::Origin::New);
+        app
+    }
+
+    #[test]
+    fn loading_a_pattern_brings_its_tempo_in_one_undo_step() {
+        let mut app = score_app("4/4 ♩=100 q q q q");
+        let mut groove = grooph_measure::notation::parse_score("4/4 h h | ♩=140 q q h").unwrap();
+        groove.set_start_bpm(87);
+        let id = app.editor.library.add("Groove".into(), groove);
+        let pushed = app.editor.docs.score.history.pushed();
+        app.load_pattern(id);
+        assert_eq!(app.editor.docs.score.score.start_bpm(), 87);
+        assert_eq!(app.editor.docs.score.score.tempo_change(1), Some(140));
+        assert_eq!(app.editor.docs.score.history.pushed(), pushed + 1);
+        app.undo();
+        assert_eq!(app.editor.docs.score.score.start_bpm(), 100);
+        assert!(!app.editor.docs.score.score.has_tempo_changes());
+    }
+
+    #[test]
+    fn a_duplicated_or_appended_bar_has_no_tempo_change() {
+        let mut app = score_app("4/4 q q q q | ♩=140 q q h");
+        app.editor.docs.score.cursor.measure_idx = 1;
+        app.duplicate_current_measure();
+        app.push_measure();
+        let score = &app.editor.docs.score.score;
+        assert_eq!(score.len(), 4);
+        assert_eq!(
+            (0..4).map(|i| score.tempo_change(i)).collect::<Vec<_>>(),
+            [None, Some(140), None, None]
+        );
+        assert_eq!(score.tempo_at(2), 140);
+    }
+
+    #[test]
+    fn a_new_score_keeps_the_start_tempo() {
+        let mut app = score_app("4/4 ♩=96 q q q q | ♩=140 q q h");
+        app.new_score(grooph_measure::StaffKind::Line);
+        assert_eq!(app.editor.docs.score.score.start_bpm(), 96);
+        assert!(!app.editor.docs.score.score.has_tempo_changes());
+    }
+
+    #[test]
+    fn a_link_with_tempo_changes_opens_the_hidden_score_tab() {
+        let cc = crate::test_support::creation_context(eframe::egui::Context::default());
+        let mut app = super::Grooph::new(&cc);
+        assert!(!app.ui.view.show_score_tab);
+        let practice_bpm = app.page_bpm(Document::Practice);
+        let link = "v=2&r=4/4+%E2%99%A9%3D96+q+q+q+q+%7C+%E2%99%A9%3D120+h+h";
+        app.open_link(grooph_link::parse_query(link).unwrap().unwrap());
+        assert!(app.ui.view.show_score_tab);
+        assert_eq!(app.document(), Document::Score);
+        assert_eq!(app.editor.docs.score.score.start_bpm(), 96);
+        assert_eq!(app.editor.docs.score.score.tempo_change(1), Some(120));
+        assert_eq!(app.page_bpm(Document::Practice), practice_bpm);
+    }
+
+    #[test]
+    fn a_link_without_changes_opens_in_practice_at_its_tempo_and_leaves_the_score_alone() {
+        let cc = crate::test_support::creation_context(eframe::egui::Context::default());
+        let mut app = super::Grooph::new(&cc);
+        let start = app.page_bpm(Document::Score);
+        app.open_link(
+            grooph_link::parse_query("v=2&r=4/4+%E2%99%A9%3D96+q+q+q+q").unwrap().unwrap(),
+        );
+        assert!(!app.ui.view.show_score_tab);
+        assert_eq!(app.document(), Document::Practice);
+        assert_eq!(app.page_bpm(Document::Practice), 96);
+        assert_eq!(app.page_bpm(Document::Score), start);
+    }
+
+    #[test]
+    fn bpm_now_shows_the_written_tempo_of_a_bar_after_a_change() {
+        let mut app = score_app("4/4 ♩=100 q q q q | ♩=140 q q h");
+        app.start_playback();
+        assert_eq!(app.played_bar_bpm(), Some(100));
+        app.playback_ctl.playback.ramp_bpm = Some(110);
+        assert_eq!(app.played_bar_bpm(), Some(110));
+        assert_eq!(app.score_timing().bpm_in_measure(1), 140);
+        app.stop_transport(super::StopReason::Other);
+        assert_eq!(app.played_bar_bpm(), None);
+    }
+
+    #[test]
+    fn editing_a_tempo_change_while_playing_keeps_playing_at_the_new_tempo() {
+        let mut app = score_app("4/4 ♩=100 q q q q | ♩=140 q q h");
+        app.start_playback();
+        app.with_undo_snapshot(|app| {
+            app.editor.doc_mut().edit_score(|s| s.set_tempo_change(1, Some(60))).unwrap_or(false)
+        });
+        assert_eq!(app.playback_ctl.transport_state, crate::TransportState::Playing);
+        assert_eq!(app.score_timing().bpm_in_measure(1), 60);
+    }
+
+    #[test]
+    fn the_score_shares_its_tempo_in_bar_one_and_practice_with_bpm() {
+        let mut app = score_app("4/4 ♩=96 q q q q | ♩=120 h h");
+        let url = app.shared_link().to_url("/").unwrap();
+        assert!(url.contains("r=4/4+%E2%99%A9%3D96+"), "{url}");
+        assert!(!url.contains("bpm="), "{url}");
+        app.select_tab(Tab::Practice);
+        app.set_page_bpm(Document::Practice, 84);
+        let url = app.shared_link().to_url("/").unwrap();
+        assert!(url.contains("bpm=84"), "{url}");
     }
 
     #[test]

@@ -29,6 +29,10 @@ impl Grooph {
             self.playback_ctl.playback.ramp_bpm = ramp_bpm;
             self.score_changed(ScoreChange::Timing);
         }
+        // Heard only on a bar the ramp scales (#385).
+        if ramp_bpm.is_some() && self.ramp_plays_now() {
+            self.playback_ctl.playback.heard_ramp_bpm = ramp_bpm;
+        }
     }
 }
 

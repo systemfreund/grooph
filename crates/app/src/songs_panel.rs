@@ -150,7 +150,7 @@ impl Grooph {
 
     /// Puts `song`'s progression on the metronome, with its meter, and opens it.
     fn use_song(&mut self, song: Song) {
-        self.stop_transport();
+        self.stop_transport(crate::StopReason::Other);
         self.chords = Some(song.progression);
         self.set_metronome_clicks(song.time_signature, None, None);
         self.show_document(Document::Metronome);

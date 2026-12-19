@@ -55,6 +55,78 @@ impl Default for PlaybackSettings {
     }
 }
 
+/// The score tab's [`PlaybackSettings`] as saved: all but `bpm`, since the
+/// score tab's tempo is its score's start tempo (#385), saved with the
+/// score only.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ScorePlayback {
+    pub(crate) count_in: bool,
+    pub(crate) swing: Swing,
+    pub(crate) gap_click: GapClick,
+    pub(crate) tempo_ramp: TempoRamp,
+    pub(crate) click: bool,
+    pub(crate) metronome_click: bool,
+}
+
+impl Default for ScorePlayback {
+    fn default() -> Self {
+        Self::of(&PlaybackSettings::default())
+    }
+}
+
+impl ScorePlayback {
+    /// `settings` without the tempo. Every field is named, so a new one of
+    /// [`PlaybackSettings`] does not compile until it is saved here too.
+    pub(crate) fn of(settings: &PlaybackSettings) -> Self {
+        let PlaybackSettings {
+            bpm: _,
+            count_in,
+            swing,
+            gap_click,
+            tempo_ramp,
+            click,
+            metronome_click,
+        } = *settings;
+        Self { count_in, swing, gap_click, tempo_ramp, click, metronome_click }
+    }
+
+    /// The settings again, at [`DEFAULT_BPM`], which the score tab never
+    /// reads: it plays its score's start tempo.
+    pub(crate) fn into_settings(self) -> PlaybackSettings {
+        let Self { count_in, swing, gap_click, tempo_ramp, click, metronome_click } = self;
+        PlaybackSettings {
+            bpm: DEFAULT_BPM,
+            count_in,
+            swing,
+            gap_click,
+            tempo_ramp,
+            click,
+            metronome_click,
+        }
+    }
+}
+
+/// Saves the score tab's [`PlaybackSettings`] as a [`ScorePlayback`], for
+/// `#[serde(with)]`.
+pub(crate) mod score_playback {
+    use super::{PlaybackSettings, ScorePlayback};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(
+        settings: &PlaybackSettings,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        ScorePlayback::of(settings).serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PlaybackSettings, D::Error> {
+        ScorePlayback::deserialize(deserializer).map(ScorePlayback::into_settings)
+    }
+}
+
 /// The playback settings of each page: the metronome's, Practice's and the
 /// score tab's. A change on one page leaves the others alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

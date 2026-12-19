@@ -870,8 +870,8 @@ impl Grooph {
                         });
                 });
             });
-        if picked.is_some() {
-            self.ui.dialogs.picker = picked;
+        if let Some(picker) = picked {
+            self.ui.dialogs.open(picker);
         }
     }
 
@@ -1234,8 +1234,9 @@ impl Grooph {
     /// The tempo ramp: where it goes, and a switch; opens its picker.
     fn tempo_ramp_row(&mut self, ui: &mut Ui) {
         let endless = self.endless_runs();
+        let bpm = self.page_bpm(self.document());
         let settings = self.tab_playback_mut();
-        let value = tempo_ramp_label(&settings.tempo_ramp, settings.bpm, endless);
+        let value = tempo_ramp_label(&settings.tempo_ramp, bpm, endless);
         if split_row(ui, "Tempo ramp", &value, &mut settings.tempo_ramp.enabled).clicked() {
             self.ui.dialogs.picker = Some(Picker::TempoRamp);
         }
@@ -1353,8 +1354,8 @@ impl Grooph {
                 picked = Some(picker);
             }
         }
-        if picked.is_some() {
-            self.ui.dialogs.picker = picked;
+        if let Some(picker) = picked {
+            self.ui.dialogs.open(picker);
         }
         let mut step = 0;
         let steps = [("−", -1, "Slower", tempo.left()), ("+", 1, "Faster", tempo.right())];
@@ -1933,7 +1934,8 @@ mod tests {
         let mut app = crate::Grooph::new(&cc);
         for (tab, target) in [(Tab::Metronome, 150), (Tab::Practice, 90), (Tab::Score, 160)] {
             app.select_tab(tab);
-            app.tab_playback_mut().bpm = 120;
+            let doc = app.document();
+            app.set_page_bpm(doc, 120);
             let ramp = &mut app.tab_playback_mut().tempo_ramp;
             (ramp.target_bpm, ramp.step_bpm, ramp.every) = (target, 5, 4);
             let texts = shared_rows_frame(&mut app, &ctx, vec![]);

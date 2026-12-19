@@ -26,7 +26,12 @@ pub const DEFAULT_BPM: u32 = 120;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoreTiming {
+    /// The tempo played before the first tempo change.
     bpm: u32,
+    /// The score's first bar with a tempo change (#385).
+    first_change: Option<usize>,
+    /// The tempo each measure plays.
+    measure_bpm: Vec<u32>,
     /// Cumulative global tick at which each measure starts. Length =
     /// `score.len() + 1`, with the last element equal to `total_loop_ticks`.
     measure_starts: Vec<u64>,
@@ -57,6 +62,8 @@ impl Default for ScoreTiming {
     fn default() -> Self {
         Self {
             bpm: 0,
+            first_change: None,
+            measure_bpm: Vec::new(),
             measure_starts: vec![0],
             measure_ticks: Vec::new(),
             ticks_per_beat: Vec::new(),
@@ -71,8 +78,13 @@ impl Default for ScoreTiming {
 }
 
 impl ScoreTiming {
+    /// The timing of `score`, its bars before the first tempo change at
+    /// `bpm` (the start tempo, a ramp's tempo or a page's setting), the
+    /// others at their written tempo.
     pub fn from_score(score: &Score, bpm: u32) -> Self {
         let n = score.len();
+        let first_change = score.first_tempo_change();
+        let mut measure_bpm: Vec<u32> = Vec::with_capacity(n);
         let mut measure_starts: Vec<u64> = Vec::with_capacity(n + 1);
         let mut measure_seconds_starts: Vec<f64> = Vec::with_capacity(n + 1);
         let mut measure_ticks: Vec<u32> = Vec::with_capacity(n);
@@ -85,7 +97,12 @@ impl ScoreTiming {
         measure_starts.push(0);
         measure_seconds_starts.push(0.0);
 
-        for m in score.measures() {
+        for (idx, m) in score.measures().iter().enumerate() {
+            let bpm = match first_change {
+                Some(first) if idx >= first => score.tempo_at(idx),
+                _ => bpm,
+            };
+            measure_bpm.push(bpm);
             let ts = m.time_signature();
             let tpb = DEFAULT_GRID.ticks_per_beat(&ts);
             let tpm = DEFAULT_GRID.ticks_per_measure(&ts);
@@ -106,6 +123,8 @@ impl ScoreTiming {
 
         Self {
             bpm,
+            first_change,
+            measure_bpm,
             measure_starts,
             measure_ticks,
             ticks_per_beat,
@@ -197,6 +216,19 @@ impl ScoreTiming {
     pub fn bpm(&self) -> u32 {
         self.bpm
     }
+
+    /// Whether bar `idx` comes before the score's first tempo change, so it
+    /// plays the start tempo (and a ramp scales it) (#385).
+    pub fn follows_start(&self, idx: usize) -> bool {
+        self.first_change.is_none_or(|first| idx < first)
+    }
+
+    /// The tempo bar `idx` plays: the start tempo given to
+    /// [`Self::from_score`] before the first change, the written one after.
+    pub fn bpm_in_measure(&self, idx: usize) -> u32 {
+        self.measure_bpm.get(idx).copied().unwrap_or(self.bpm)
+    }
+
     pub fn measure_count(&self) -> usize {
         self.measure_ticks.len()
     }
@@ -513,5 +545,98 @@ mod tests {
             whole.clone().with_loop(BarRange::new(3, 9)).loop_bars(),
             BarRange::new(3, 3).unwrap()
         );
+    }
+
+    // #385: tempo changes per bar.
+
+    /// Four bars of 4/4 at a start tempo of 100, ♩=`change` from bar 3.
+    fn changing_score(change: u32) -> Score {
+        let mut score = score_of(&[TimeSignature::FOUR_FOUR; 4]);
+        score.set_start_bpm(100);
+        score.set_tempo_change(2, Some(change));
+        score
+    }
+
+    fn assert_close(got: f64, want: f64, what: &str) {
+        assert!((got - want).abs() < 1e-9, "{what}: {got} != {want}");
+    }
+
+    #[test]
+    fn bars_from_a_tempo_change_on_last_as_at_the_written_tempo() {
+        let score = changing_score(120);
+        let t = ScoreTiming::from_score(&score, score.start_bpm());
+        // A 4/4 bar lasts 2.4 s at 100 and 2 s at 120.
+        for (i, want) in [0.0, 2.4, 4.8, 6.8, 8.8].into_iter().enumerate() {
+            assert_close(t.measure_start_seconds(i), want, &format!("start of bar {}", i + 1));
+        }
+        assert_eq!((0..4).map(|i| t.bpm_in_measure(i)).collect::<Vec<_>>(), [100, 100, 120, 120]);
+    }
+
+    #[test]
+    fn the_played_start_tempo_applies_only_to_bars_before_the_first_change() {
+        // A ramp plays the start bars at 120; the change still plays 150.
+        let score = changing_score(150);
+        let t = ScoreTiming::from_score(&score, 120);
+        assert_eq!((0..4).map(|i| t.bpm_in_measure(i)).collect::<Vec<_>>(), [120, 120, 150, 150]);
+        assert_eq!(
+            (0..4).map(|i| t.follows_start(i)).collect::<Vec<_>>(),
+            [true, true, false, false]
+        );
+        assert_close(t.measure_start_seconds(2), 4.0, "two bars at 120");
+        assert_close(t.measure_start_seconds(4), 4.0 + 3.2, "then two at 150");
+    }
+
+    #[test]
+    fn a_loop_over_a_tempo_change_lasts_the_seconds_of_each_of_its_bars() {
+        let score = changing_score(120);
+        let t = ScoreTiming::from_score(&score, 100).with_loop(crate::BarRange::new(1, 2));
+        assert_close(t.total_loop_seconds(), 2.4 + 2.0, "bar 2 at 100, bar 3 at 120");
+    }
+
+    #[test]
+    fn law_timing_without_changes_unchanged_over_random_scores() {
+        use crate::generator::{GeneratorSettings, Rng, generate_score};
+        let meters = [
+            TimeSignature::FOUR_FOUR,
+            TimeSignature::THREE_FOUR,
+            TimeSignature::SIX_EIGHT,
+            TimeSignature::SEVEN_EIGHT,
+            TimeSignature::new(5, 16),
+        ];
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let measures: Vec<Measure> = (0..1 + rng.below(6))
+                .map(|_| {
+                    let ts = meters[rng.below(meters.len())];
+                    let settings = GeneratorSettings {
+                        time_signature: ts,
+                        bars: 1,
+                        ..GeneratorSettings::default()
+                    };
+                    generate_score(&settings, &mut rng).unwrap().into_measures().remove(0)
+                })
+                .collect();
+            let score = Score::new(measures);
+            let bpm = 20 + rng.below(281) as u32;
+            let t = ScoreTiming::from_score(&score, bpm);
+            // The constant-tempo timing before #385: every tick lasts as long.
+            let spt = 60.0 / (bpm as f64 * (DEFAULT_GRID.ticks_per_whole / 4) as f64);
+            let mut ticks = 0u64;
+            for (i, m) in score.measures().iter().enumerate() {
+                let ctx = format!("seed {seed}, bar {}", i + 1);
+                assert_eq!(t.measure_start_tick(i), ticks, "{ctx}");
+                assert_close(t.measure_start_seconds(i), ticks as f64 * spt, &ctx);
+                assert_close(t.seconds_per_tick_in_measure(i), spt, &ctx);
+                assert_close(
+                    t.global_tick_to_seconds(ticks as f64 + 1.0),
+                    (ticks + 1) as f64 * spt,
+                    &ctx,
+                );
+                ticks += DEFAULT_GRID.ticks_per_measure(&m.time_signature()) as u64;
+            }
+            assert_eq!(t.total_loop_ticks(), ticks, "seed {seed}");
+            assert_close(t.total_loop_seconds(), ticks as f64 * spt, &format!("seed {seed}"));
+            assert_eq!(t.bpm(), bpm, "seed {seed}");
+        }
     }
 }

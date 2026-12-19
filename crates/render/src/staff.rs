@@ -12,7 +12,7 @@ use eframe::egui;
 use eframe::egui::{Color32, Rangef, Stroke};
 use grooph_layout::glyphs;
 use grooph_layout::staff::Staff;
-use grooph_layout::staff_layout::{StaffLayout, StaffOpts};
+use grooph_layout::staff_layout::{PlacedTempoMark, StaffLayout, StaffOpts};
 use grooph_layout::text_rows::TextRowKind;
 use grooph_measure::counting::CountConfig;
 use grooph_measure::{Cursor, MeasureIdx, Score, StaffKind, VoiceIdx};
@@ -161,6 +161,9 @@ pub fn draw_staff(ui: &mut egui::Ui, ctx: &RenderContext) {
             let measure_count_tick =
                 count_tick.filter(|(idx, _, _)| *idx == placed.measure_idx).map(|(_, t, c)| (t, c));
             render_measure_at(ui, ctx, placed, cursor_x);
+            if let Some(mark) = &placed.tempo_mark {
+                draw_tempo_mark(ui.painter(), mark, &staff_opts.font_id.family, color);
+            }
             // The rows of text along the bar, where the layout put them:
             // clear of this bar's own notes, on their side of the staff.
             for row in &placed.text_rows {
@@ -189,6 +192,25 @@ pub fn draw_staff(ui: &mut egui::Ui, ctx: &RenderContext) {
         && let Some(pos) = beat_anchor_pos(staff, idx, tick)
     {
         draw_beat_anchor(ui.painter(), pos, staff_opts.em, highlight, intensity);
+    }
+}
+
+/// The "♩ = 96" mark of a tempo change: the metronome-mark note, then the
+/// text in bold (drawn twice, whole pixels apart: egui's font has no bold
+/// face).
+fn draw_tempo_mark(
+    painter: &egui::Painter,
+    mark: &PlacedTempoMark,
+    music: &egui::FontFamily,
+    color: Color32,
+) {
+    crate::glyph::draw_glyph(painter, &mark.note, music, color);
+    let font = egui::FontId::proportional(mark.text_size);
+    let ppp = painter.ctx().pixels_per_point();
+    let bold = (0.07 * mark.text_size * ppp).round().max(1.0) / ppp;
+    for dx in [0.0, bold] {
+        let at = mark.text_pos + egui::vec2(dx, 0.0);
+        painter.text(at, egui::Align2::LEFT_CENTER, mark.text(), font.clone(), color);
     }
 }
 

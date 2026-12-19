@@ -221,6 +221,8 @@ impl Doc for RhythmDoc {
 
     fn edit_score_by(&mut self, edit: &mut dyn FnMut(&mut Score)) -> bool {
         edit(&mut self.score);
+        // A backstop for edits through `measures_mut` (#385).
+        self.score.keep_tempo_rule();
         true
     }
 }
@@ -311,7 +313,7 @@ impl Grooph {
             return;
         }
         // Also cancels a calibration run.
-        self.stop_transport();
+        self.stop_transport(crate::StopReason::PageSwitch);
         if self.metronome_mode() {
             self.close_metronome();
         }
@@ -355,7 +357,6 @@ impl Grooph {
 #[cfg(test)]
 mod tests {
     use super::Document;
-    use crate::score_change::ScoreChange;
     use crate::shell::Tab;
     use crate::{APP_STATE_KEY, Grooph, Mode, PersistedState};
     use grooph_measure::notation::{format_score, parse_score};
@@ -457,7 +458,7 @@ mod tests {
         let (mut app, _) = app_with_groove();
         assert!(app.editor.docs.score.dirty);
         app.open_link(grooph_link::parse_query("v=2&bpm=120").unwrap().unwrap());
-        assert_eq!(app.tab_playback().bpm, 120);
+        assert_eq!(app.page_bpm(Document::Score), 120);
         assert!(app.editor.docs.score.dirty);
     }
 
@@ -467,10 +468,10 @@ mod tests {
     fn a_metronome_links_tempo_leaves_a_clean_score_alone() {
         let (mut app, _) = app_with_groove();
         app.editor.docs.score.dirty = false;
-        app.tab_playback_mut().bpm = 100;
+        app.set_page_bpm(Document::Metronome, 100);
         app.open_link(grooph_link::parse_query("v=2&bpm=120&ts=3/4").unwrap().unwrap());
         assert!(app.metronome_mode());
-        assert_eq!(app.tab_playback().bpm, 120);
+        assert_eq!(app.page_bpm(Document::Metronome), 120);
         assert!(!app.editor.docs.score.dirty);
     }
 
@@ -478,16 +479,16 @@ mod tests {
     fn a_tempo_link_sets_the_tempo_of_the_page_shown_alone() {
         let (mut app, _) = app_with_groove();
         app.save_active_pattern();
-        let score_bpm = app.playback_ctl.settings.score.bpm;
+        let score_bpm = app.editor.docs.score.score.start_bpm();
         app.select_tab(Tab::Practice);
         app.open_link(grooph_link::parse_query("v=2&bpm=133").unwrap().unwrap());
         assert_eq!(app.playback_ctl.settings.practice.bpm, 133);
-        assert_eq!(app.playback_ctl.settings.score.bpm, score_bpm);
+        assert_eq!(app.editor.docs.score.score.start_bpm(), score_bpm);
         assert!(!app.editor.docs.score.dirty);
         // In the score tab it is a change of the saved score.
         app.select_tab(Tab::Score);
         app.open_link(grooph_link::parse_query("v=2&bpm=134").unwrap().unwrap());
-        assert_eq!(app.playback_ctl.settings.score.bpm, 134);
+        assert_eq!(app.editor.docs.score.score.start_bpm(), 134);
         assert!(app.editor.docs.score.dirty);
     }
 
@@ -496,7 +497,7 @@ mod tests {
         let mut app = app();
         let bpms = |app: &Grooph| {
             let s = &app.playback_ctl.settings;
-            [s.metronome.bpm, s.practice.bpm, s.score.bpm]
+            [s.metronome.bpm, s.practice.bpm, app.editor.docs.score.score.start_bpm()]
         };
         let before = bpms(&app);
         // A metronome link, opened from the score tab: the metronome's.
@@ -570,46 +571,48 @@ mod tests {
         let id = app.save_active_pattern();
         for tab in [Tab::Practice, Tab::Metronome] {
             app.select_tab(tab);
-            app.tab_playback_mut().bpm += 5;
-            app.score_changed(ScoreChange::Tempo);
+            let doc = app.document();
+            app.set_page_bpm(doc, app.page_bpm(doc) + 5);
             assert!(!app.editor.docs.score.dirty, "{tab:?}");
             assert_eq!(app.editor.docs.score.active_pattern_id, Some(id));
         }
         // The score tab's own tempo is a change of its score.
         app.select_tab(Tab::Score);
-        app.tab_playback_mut().bpm += 5;
-        app.score_changed(ScoreChange::Tempo);
+        app.set_page_bpm(Document::Score, app.page_bpm(Document::Score) + 5);
         assert!(app.editor.docs.score.dirty);
     }
 
     #[test]
     fn the_library_keeps_the_score_tabs_tempo() {
         let (mut app, _) = app_with_groove();
-        app.playback_ctl.settings.score.bpm = 101;
+        app.editor.docs.score.score.set_start_bpm(101);
         app.playback_ctl.settings.practice.bpm = 102;
         app.playback_ctl.settings.metronome.bpm = 103;
         // Saved from another page: the score tab's tempo.
         app.select_tab(Tab::Practice);
         let id = app.save_active_pattern();
-        assert_eq!(app.editor.library.get(id).unwrap().bpm, 101);
+        assert_eq!(app.editor.library.get(id).unwrap().score.start_bpm(), 101);
         app.select_tab(Tab::Metronome);
         let new = app.save_pattern_as();
-        assert_eq!(app.editor.library.get(new).unwrap().bpm, 101);
+        assert_eq!(app.editor.library.get(new).unwrap().score.start_bpm(), 101);
         // Loading sets the score tab's tempo alone.
-        app.editor.library.update(id, app.editor.docs.score.score.clone(), 88);
+        let mut at_88 = app.editor.docs.score.score.clone();
+        at_88.set_start_bpm(88);
+        app.editor.library.update(id, at_88);
         app.load_pattern(id);
         assert_eq!(app.tab(), Tab::Score);
         let s = &app.playback_ctl.settings;
-        assert_eq!([s.metronome.bpm, s.practice.bpm, s.score.bpm], [103, 102, 88]);
+        let start = app.editor.docs.score.score.start_bpm();
+        assert_eq!([s.metronome.bpm, s.practice.bpm, start], [103, 102, 88]);
         // Practice's rhythm is saved with Practice's tempo, and opens in the
         // score tab with it.
         app.select_tab(Tab::Practice);
         let saved = app.save_practice_rhythm(0.0);
-        assert_eq!(app.editor.library.get(saved).unwrap().bpm, 102);
+        assert_eq!(app.editor.library.get(saved).unwrap().score.start_bpm(), 102);
         app.ui.dialogs.picker = None;
         app.open_practice_save();
         assert_eq!(app.tab(), Tab::Score);
-        assert_eq!(app.playback_ctl.settings.score.bpm, 102);
+        assert_eq!(app.editor.docs.score.score.start_bpm(), 102);
         assert_eq!(app.playback_ctl.settings.practice.bpm, 102);
         assert_eq!(app.playback_ctl.settings.metronome.bpm, 103);
     }

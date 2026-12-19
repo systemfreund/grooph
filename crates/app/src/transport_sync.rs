@@ -15,7 +15,6 @@ use log::warn;
 use crate::Grooph;
 use crate::TransportState;
 use crate::playback_clock;
-use crate::score_change::ScoreChange;
 
 /// Share of a beat's error closed per beat: small, so the clock's jitter and
 /// the block lag of the published cursor do not wobble the tempo.
@@ -250,11 +249,12 @@ impl Grooph {
 
     /// Sets the page's tempo, unless the sync sets it.
     pub(crate) fn set_tempo(&mut self, bpm: u32) {
-        if self.tempo_locked() || bpm == self.tab_playback().bpm {
+        if self.tempo_locked() {
             return;
         }
-        self.tab_playback_mut().bpm = bpm;
-        self.score_changed(ScoreChange::Tempo);
+        // The page's tempo, in the score tab the start tempo or the open
+        // picker's bar, one undo step per opening of the picker (#385).
+        self.pick_tempo(bpm);
     }
 
     /// The tempo as the cards and the transport show it, with its label: the
@@ -265,9 +265,13 @@ impl Grooph {
             let marker = if shown.lost { "Lost" } else { "Sync" };
             return ("BPM", format!("{} {marker}", shown.bpm));
         }
-        match self.playback_ctl.playback.ramp_bpm {
+        // The page's tempo (the score's start tempo in the score tab); while
+        // playing, the tempo of the bar being played, ramp included, wherever
+        // it differs from it (#385).
+        let page = self.page_bpm(self.document());
+        match self.played_bar_bpm().filter(|&bpm| bpm != page) {
             Some(bpm) => ("BPM now", bpm.to_string()),
-            None => ("BPM", self.tab_playback().bpm.to_string()),
+            None => ("BPM", page.to_string()),
         }
     }
 
@@ -290,7 +294,9 @@ impl Grooph {
             let playing = self.playback_ctl.transport_state == TransportState::Playing;
             let plan = event_plan(event, playing);
             if plan.stop {
-                self.stop_transport();
+                // The device stopped, not the user's play button: as every
+                // other caller (#385).
+                self.stop_transport(crate::StopReason::Other);
             }
             // Only a Stop ends following; a Start or Continue begins it.
             self.playback_ctl.midi.sync_following = event != Transport::Stop;

@@ -3,6 +3,7 @@
 //! settings card and the options sheet. Also the grouping picker of the level
 //! dialog.
 
+use crate::documents::Document;
 use crate::guide::Guide;
 use crate::library_panel::{PreviewLook, pattern_preview};
 use crate::metronome_view::{FillLook, click_fills, ratio_label};
@@ -25,7 +26,7 @@ use grooph_measure::generator::{
 use grooph_measure::swing::{MAX_SWING_PERCENT, MIN_SWING_PERCENT, SwingUnit};
 use grooph_measure::tap_tempo::{TapPulse, tap_pulse};
 use grooph_measure::tempo::{MAX_BPM, MIN_BPM};
-use grooph_measure::{HiddenRests, Score, TimeSignature, Voicing};
+use grooph_measure::{HiddenRests, MeasureIdx, Score, TimeSignature, Voicing};
 use std::ops::RangeInclusive;
 
 /// Height of a touch-friendly row or button.
@@ -57,7 +58,10 @@ pub(crate) enum Picker {
     Subdivision,
     Complexity,
     Bars,
+    /// The page's tempo: the start tempo of the score tab's score.
     Bpm,
+    /// The tempo change of a bar of the score tab's score (#385).
+    BarTempo(MeasureIdx),
     Swing,
     /// What the staff shows while playing.
     Guide,
@@ -104,6 +108,25 @@ pub(crate) enum Picker {
     Settings,
     /// Contact, keybindings and touch controls.
     Help,
+}
+
+/// The tempo of the score tab's score a tempo picker edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TempoTarget {
+    /// The start tempo.
+    Start,
+    /// The tempo change of a bar.
+    Bar(MeasureIdx),
+}
+
+/// What the open tempo picker last wrote: the first change in an opening
+/// pushes an undo step, the later ones change the score in place, unless
+/// an undo or redo changed it in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TempoEdit {
+    target: TempoTarget,
+    /// The target's value after the write.
+    wrote: Option<u32>,
 }
 
 /// The click Practice and the score tab play (see
@@ -478,6 +501,7 @@ impl Grooph {
                 Picker::Complexity => "Level",
                 Picker::Bars => "Bars",
                 Picker::Bpm => "Tempo",
+                Picker::BarTempo(_) => "",
                 Picker::Swing => "Swing",
                 Picker::Guide => "Guide",
                 Picker::Counting => "Count labels",
@@ -504,7 +528,10 @@ impl Grooph {
                 Picker::Settings => "Settings",
                 Picker::Help => "Help",
             };
-            ui.heading(title);
+            match picker {
+                Picker::BarTempo(idx) => ui.heading(format!("Tempo from bar {}", idx + 1)),
+                _ => ui.heading(title),
+            };
             ui.add_space(8.0);
             let picked = match picker {
                 Picker::TimeSignature => self.time_signature_choices(ui),
@@ -512,7 +539,11 @@ impl Grooph {
                 Picker::Complexity => self.complexity_choices(ui),
                 Picker::Bars => self.bars_choices(ui),
                 Picker::Bpm => {
-                    self.bpm_editor(ui);
+                    self.bpm_editor(ui, None);
+                    false
+                }
+                Picker::BarTempo(idx) => {
+                    self.bpm_editor(ui, Some(idx));
                     false
                 }
                 Picker::Swing => {
@@ -688,12 +719,65 @@ impl Grooph {
         picked.is_some()
     }
 
-    /// Big tempo display with steppers, a slider and tap tempo. Under the
-    /// MIDI sync the tempo is the device's: shown with its marker, and the
-    /// controls are read-only.
-    fn bpm_editor(&mut self, ui: &mut Ui) {
+    /// A value the open tempo picker moved to: the page's tempo, or in the
+    /// score tab the start tempo or the tempo change of the picker's bar,
+    /// where an opening of the picker is one undo step (#385).
+    pub(crate) fn pick_tempo(&mut self, bpm: u32) {
+        let doc = self.editor.document;
+        if doc != Document::Score {
+            self.set_page_bpm(doc, bpm);
+            return;
+        }
+        let target = match self.ui.dialogs.picker {
+            Some(Picker::BarTempo(idx)) => TempoTarget::Bar(idx),
+            _ => TempoTarget::Start,
+        };
+        self.write_score_tempo(target, Some(bpm));
+    }
+
+    /// `target`'s value in the score tab's score.
+    fn score_tempo(&self, target: TempoTarget) -> Option<u32> {
+        let score = &self.editor.docs.score.score;
+        match target {
+            TempoTarget::Start => Some(score.start_bpm()),
+            TempoTarget::Bar(idx) => score.tempo_change(idx),
+        }
+    }
+
+    /// Open the BPM picker for bar `idx`'s tempo change (the bar menu's
+    /// *Tempo change…*, a tap on the bar's mark): a new undo step.
+    pub(crate) fn open_bar_tempo(&mut self, idx: MeasureIdx) {
+        self.ui.dialogs.open(Picker::BarTempo(idx));
+    }
+
+    /// Write `bpm` to `target` of the score tab's score (`None` removes a
+    /// bar's change), as part of the open tempo picker's undo step.
+    pub(crate) fn write_score_tempo(&mut self, target: TempoTarget, bpm: Option<u32>) {
+        let before = self.score_tempo(target);
+        let step =
+            self.ui.dialogs.tempo_edit.is_none_or(|e| e.target != target || e.wrote != before);
+        let changed = self.edit_score_tempo(step, |score| match (target, bpm) {
+            (TempoTarget::Start, Some(bpm)) => score.set_start_bpm(bpm),
+            (TempoTarget::Start, None) => false,
+            (TempoTarget::Bar(idx), bpm) => score.set_tempo_change(idx, bpm),
+        });
+        if changed {
+            let wrote = self.score_tempo(target);
+            self.ui.dialogs.tempo_edit = Some(TempoEdit { target, wrote });
+        }
+    }
+
+    /// Big tempo display with steppers, a slider and tap tempo: the page's
+    /// tempo, or with `bar` the tempo from that bar of the score tab's
+    /// score on, which a bar with a change can remove. Under the MIDI sync
+    /// the tempo is the device's: shown with its marker, and the controls
+    /// are read-only.
+    fn bpm_editor(&mut self, ui: &mut Ui, bar: Option<MeasureIdx>) {
         let shown = self.sync_tempo();
-        let stored = self.tab_playback().bpm;
+        let stored = match bar {
+            Some(idx) => self.editor.docs.score.score.tempo_at(idx),
+            None => self.page_bpm(self.document()),
+        };
         let bpm = shown.map_or(stored, |shown| shown.bpm);
         ui.vertical_centered(|ui| {
             ui.label(RichText::new(bpm.to_string()).size(56.0).strong());
@@ -703,7 +787,10 @@ impl Grooph {
             }
         });
         let edited = ui.add_enabled_ui(shown.is_none(), |ui| self.bpm_controls(ui, bpm)).inner;
-        self.set_tempo(edited);
+        if edited != bpm {
+            self.set_tempo(edited);
+        }
+        ui.add_enabled_ui(shown.is_none(), |ui| self.remove_tempo_button(ui, bar));
     }
 
     /// The steppers, slider and tap of [`Self::bpm_editor`]: the tempo they
@@ -738,6 +825,20 @@ impl Grooph {
             bpm = tapped;
         }
         bpm
+    }
+
+    /// *Remove tempo change* under the picker of `bar`, on a bar with a
+    /// change: removes it and closes the picker.
+    fn remove_tempo_button(&mut self, ui: &mut Ui, bar: Option<MeasureIdx>) {
+        if let Some(idx) = bar
+            && self.editor.docs.score.score.tempo_change(idx).is_some()
+        {
+            ui.add_space(8.0);
+            if wide_button(ui, "Remove tempo change", 19.0, ROW_HEIGHT).clicked() {
+                self.write_score_tempo(TempoTarget::Bar(idx), None);
+                self.ui.dialogs.close_picker();
+            }
+        }
     }
 
     /// Meter of the metronome tab: any the editor offers. Returns whether
@@ -1104,7 +1205,7 @@ impl Grooph {
     /// happens at the target, and whether the reached tempo stays: the
     /// page's own tempo ramp.
     fn tempo_ramp_choices(&mut self, ui: &mut Ui) {
-        let start = self.tab_playback().bpm;
+        let start = self.page_bpm(self.document());
         let endless = self.endless_runs();
         let locked = self.tempo_locked();
         let ramp = &mut self.playback_ctl.settings.get_mut(self.editor.document).tempo_ramp;
