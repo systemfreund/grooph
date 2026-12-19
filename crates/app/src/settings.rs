@@ -13,6 +13,7 @@ use crate::play_along::PlayAlongSettings;
 use crate::{CountingSettings, StickingSettings};
 use grooph_audio::{GapClick, TempoRamp};
 use grooph_link::MAX_STRUM_SPREAD_MS;
+use grooph_measure::Instrument;
 use grooph_measure::generator::GeneratorSettings;
 use grooph_measure::swing::Swing;
 use grooph_measure::tempo::DEFAULT_BPM;
@@ -153,6 +154,12 @@ pub(crate) struct MidiOutSettings {
     /// The port the drum notes go to, by name; `None` sends them to the
     /// chords' port ("Same as chords"), on one connection.
     pub(crate) drum_port: Option<String>,
+    /// Whether each instrument of the drum score is sent on its own channel
+    /// (see `instrument_channels`). Off, all of it goes on the drum channel.
+    pub(crate) channel_per_instrument: bool,
+    /// The channel of each instrument set to one of its own, 1 to 16. An
+    /// instrument not listed is on the drum channel.
+    pub(crate) instrument_channels: Vec<(Instrument, u8)>,
 }
 
 impl Default for MidiOutSettings {
@@ -166,6 +173,8 @@ impl Default for MidiOutSettings {
             drum_score: false,
             drum_channel: 10,
             drum_port: None,
+            channel_per_instrument: false,
+            instrument_channels: Vec::new(),
         }
     }
 }
@@ -179,6 +188,24 @@ impl MidiOutSettings {
     /// The drum channel as sent (0 to 15).
     pub(crate) fn wire_drum_channel(&self) -> u8 {
         self.drum_channel.clamp(1, 16) - 1
+    }
+
+    /// The channel `instrument`'s drum notes are shown on, 1 to 16: its own
+    /// channel with the option on, else the drum channel.
+    pub(crate) fn instrument_channel(&self, instrument: Instrument) -> u8 {
+        self.instrument_channels
+            .iter()
+            .find(|(i, _)| *i == instrument)
+            .map_or(self.drum_channel, |(_, channel)| *channel)
+    }
+
+    /// The instruments' own channels as sent (0 to 15): none with the option
+    /// off, so the drum notes are all on the drum channel as before.
+    pub(crate) fn wire_instrument_channels(&self) -> Vec<(Instrument, u8)> {
+        if !self.channel_per_instrument {
+            return Vec::new();
+        }
+        self.instrument_channels.iter().map(|(i, c)| (*i, (*c).clamp(1, 16) - 1)).collect()
     }
 
     /// The latency in seconds.
@@ -305,6 +332,47 @@ mod tests {
         assert!(!loaded.drum_score);
         assert_eq!(loaded.drum_channel, 10);
         assert_eq!(loaded.drum_port, None, "Same as chords");
+    }
+
+    #[test]
+    fn settings_saved_before_the_channel_per_instrument_load_with_it_off() {
+        let saved = "(drum_score:true,drum_channel:11)";
+        let loaded: MidiOutSettings = ron::from_str(saved).unwrap();
+        assert!(loaded.drum_score);
+        assert_eq!(loaded.drum_channel, 11);
+        assert!(!loaded.channel_per_instrument);
+        assert!(loaded.instrument_channels.is_empty());
+        assert_eq!(loaded.wire_instrument_channels(), []);
+    }
+
+    #[test]
+    fn the_instrument_channels_are_saved_and_sent_only_with_the_option_on() {
+        let settings = MidiOutSettings {
+            drum_score: true,
+            channel_per_instrument: true,
+            instrument_channels: vec![(Instrument::Kick, 2), (Instrument::Snare, 16)],
+            ..Default::default()
+        };
+        let text = ron::to_string(&settings).unwrap();
+        let loaded: MidiOutSettings = ron::from_str(&text).unwrap();
+        assert_eq!(loaded, settings);
+        assert_eq!(
+            loaded.wire_instrument_channels(),
+            [(Instrument::Kick, 1), (Instrument::Snare, 15)],
+        );
+        let off = MidiOutSettings { channel_per_instrument: false, ..settings };
+        assert_eq!(off.wire_instrument_channels(), []);
+    }
+
+    #[test]
+    fn an_instrument_shows_the_drum_channel_unless_it_has_its_own() {
+        let settings = MidiOutSettings {
+            drum_channel: 11,
+            instrument_channels: vec![(Instrument::Kick, 2)],
+            ..Default::default()
+        };
+        assert_eq!(settings.instrument_channel(Instrument::Kick), 2);
+        assert_eq!(settings.instrument_channel(Instrument::Snare), 11);
     }
 
     #[test]

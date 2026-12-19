@@ -5,9 +5,13 @@
 use eframe::egui::{self, Ui};
 use log::warn;
 
+use grooph_measure::Instrument;
+
 use crate::Grooph;
-use crate::midi_out::lock;
+use crate::drum_map::map_for;
+use crate::midi_out::{drum_instruments, lock};
 use crate::pickers::{ROW_HEIGHT, choice_grid, dialog_scroll_height, wide_button};
+use crate::settings::MidiOutSettings;
 use crate::shell::switch_row;
 
 impl Grooph {
@@ -115,6 +119,10 @@ impl Grooph {
         }
 
         ui.add_space(12.0);
+        let instruments = drum_instruments(map_for(
+            &self.playback_ctl.devices.drum_maps,
+            self.connected_midi_port(),
+        ));
         let settings = &mut self.playback_ctl.devices.midi_out;
         ui.add(egui::Slider::new(&mut settings.channel, 1..=16).text("Channel"));
         ui.add(egui::Slider::new(&mut settings.velocity, 1..=127).text("Velocity"));
@@ -128,6 +136,11 @@ impl Grooph {
         if settings.drum_score {
             ui.add(egui::Slider::new(&mut settings.drum_channel, 1..=16).text("Drum channel"));
             ui.weak("The drum score's hits as notes, at the drum map's notes of the MIDI input.");
+            switch_row(ui, "Channel per instrument", &mut settings.channel_per_instrument);
+            if settings.channel_per_instrument {
+                ui.weak("Each instrument's own channel; one not set is on the drum channel.");
+                instrument_channel_rows(ui, settings, &instruments);
+            }
             ui.add_space(8.0);
             self.drum_port_choices(ui);
         }
@@ -191,6 +204,25 @@ impl Grooph {
         }
         if let Some(err) = self.playback_ctl.midi.drum_output_error.clone() {
             ui.colored_label(ui.visuals().error_fg_color, err);
+        }
+    }
+}
+
+/// One channel slider per instrument of the drum map, each on the instrument's
+/// own channel, or the drum channel while it has none.
+fn instrument_channel_rows(
+    ui: &mut Ui,
+    settings: &mut MidiOutSettings,
+    instruments: &[Instrument],
+) {
+    for &instrument in instruments {
+        let mut channel = settings.instrument_channel(instrument);
+        let slider = egui::Slider::new(&mut channel, 1..=16).text(instrument.label());
+        if ui.add(slider).changed() {
+            match settings.instrument_channels.iter_mut().find(|(i, _)| *i == instrument) {
+                Some((_, own)) => *own = channel,
+                None => settings.instrument_channels.push((instrument, channel)),
+            }
         }
     }
 }

@@ -868,6 +868,8 @@ mod tests {
             drum_score: true,
             drum_channel: 11,
             drum_port: Some("Synth".into()),
+            channel_per_instrument: true,
+            instrument_channels: vec![(grooph_measure::Instrument::Kick, 2)],
         };
         let saved = ron::to_string(&state).unwrap();
         let (restored, backup) = restore(Some(&saved));

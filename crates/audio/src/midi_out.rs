@@ -110,11 +110,15 @@ pub(crate) fn drum_record(
     kind | (u64::from(drum_slot(instrument, technique)) << KIND_BITS) | (sample << SAMPLE_SHIFT)
 }
 
-/// The notes a kit is sent as: the channel, and for each instrument and
+/// The notes a kit is sent as: the drum channel, the channel of each
+/// instrument (the drum channel unless routed, see
+/// [`DrumNotes::with_instrument_channels`]), and for each instrument and
 /// technique the note it is sent on (none: not sent).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrumNotes {
     channel: u8,
+    /// The channel of each instrument's notes, by [`Instrument`] index.
+    channels: [u8; Instrument::COUNT],
     notes: [Option<u8>; DRUM_SLOTS],
 }
 
@@ -133,7 +137,37 @@ impl DrumNotes {
                 *slot = Some(note & 0x7F);
             }
         }
-        Self { channel: channel & 0x0F, notes }
+        let channel = channel & 0x0F;
+        Self { channel, channels: [channel; Instrument::COUNT], notes }
+    }
+
+    /// The same notes, with each instrument in `channels` (0 to 15) sent on
+    /// its own channel; the others stay on the drum channel.
+    pub fn with_instrument_channels(
+        mut self,
+        channels: impl IntoIterator<Item = (Instrument, u8)>,
+    ) -> Self {
+        for (instrument, channel) in channels {
+            self.channels[instrument as usize] = channel & 0x0F;
+        }
+        self
+    }
+
+    /// The channel `slot`'s instrument's notes are sent on.
+    fn slot_channel(&self, slot: u8) -> u8 {
+        self.channels[usize::from(slot) / TECHNIQUES]
+    }
+
+    /// The channels the drum notes go out on, one bit per channel: the drum
+    /// channel always, and every instrument's channel that has a note.
+    pub fn channels_used(&self) -> u16 {
+        let used = self
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, note)| note.is_some())
+            .fold(0u16, |used, (slot, _)| used | 1 << self.slot_channel(slot as u8));
+        used | 1 << self.channel
     }
 
     /// The note `instrument` played with `technique` is sent on, if any.
@@ -327,6 +361,15 @@ pub struct DrumMidi {
     pub own_port: Option<Box<dyn TimedMidiSink>>,
 }
 
+/// All notes off on every channel of `channels` (one bit per channel).
+fn all_notes_off_of(sink: &mut dyn TimedMidiSink, channels: u16) {
+    for channel in 0..16u8 {
+        if channels & (1 << channel) != 0 {
+            sink.all_notes_off(channel);
+        }
+    }
+}
+
 /// The sink a drum message goes to: the drum port's, else the chords'.
 fn drum_target<'a>(
     own: &'a mut Option<Box<dyn TimedMidiSink>>,
@@ -447,7 +490,7 @@ impl ChordMidiPump {
     /// channel of the old setting's port end first.
     fn apply_drums(&mut self, drums: Option<DrumMidi>) {
         if let Some(old) = self.drums.take() {
-            drum_target(&mut self.drum_sink, &mut self.sink).all_notes_off(old.channel);
+            all_notes_off_of(drum_target(&mut self.drum_sink, &mut self.sink), old.channels_used());
         }
         self.drum_sink = None;
         if let Some(drums) = drums {
@@ -467,8 +510,9 @@ impl ChordMidiPump {
             _ => DRUM_VELOCITY,
         };
         let sink = drum_target(&mut self.drum_sink, &mut self.sink);
-        sink.send_at(at, &[0x90 | drums.channel, note, velocity]);
-        sink.send_at(at + DRUM_GATE_S, &[0x80 | drums.channel, note, 0]);
+        let channel = drums.slot_channel(slot);
+        sink.send_at(at, &[0x90 | channel, note, velocity]);
+        sink.send_at(at + DRUM_GATE_S, &[0x80 | channel, note, 0]);
     }
 
     /// The anchor to time by after `sample` is read at `now`: the current one,
@@ -498,7 +542,10 @@ impl ChordMidiPump {
         }
         self.sink.all_notes_off(self.channel);
         if let Some(drums) = self.drums {
-            drum_target(&mut self.drum_sink, &mut self.sink).all_notes_off(drums.channel);
+            all_notes_off_of(
+                drum_target(&mut self.drum_sink, &mut self.sink),
+                drums.channels_used(),
+            );
         }
     }
 }
@@ -1479,6 +1526,84 @@ mod tests {
         ring.silence.store(true, Ordering::Relaxed);
         pump.drain(1.0);
         assert_eq!(*log.lock().unwrap(), [Sent::AllOff(0), Sent::AllOff(9)]);
+    }
+
+    /// The kit of [`kit_notes`], with the kick on channel 1, the snare on 2
+    /// and the hi-hat on 3 (0-based 0, 1, 2); the ride stays on channel 10.
+    fn routed_kit() -> DrumNotes {
+        kit_notes().with_instrument_channels([
+            (Instrument::Kick, 0),
+            (Instrument::Snare, 1),
+            (Instrument::HiHat, 2),
+        ])
+    }
+
+    #[test]
+    fn each_instrument_is_sent_on_its_own_channel_and_the_rest_on_the_drum_channel() {
+        let ring = Arc::new(MidiRing::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 5, 100);
+        pump.drums = Some(routed_kit());
+        ring.set_rate(1000);
+        ring.push(anchor_record(0));
+        ring.push(drum_record(Level::Normal, Instrument::Kick, Technique::Normal, 100));
+        ring.push(drum_record(Level::Normal, Instrument::Snare, Technique::Normal, 200));
+        ring.push(drum_record(Level::Normal, Instrument::HiHat, Technique::Closed, 300));
+        ring.push(drum_record(Level::Normal, Instrument::Ride, Technique::Normal, 400));
+        pump.drain(10.0);
+        let sent = log.lock().unwrap();
+        // (note, channel) of each note-on.
+        let ons: Vec<(u8, u8)> = sent
+            .iter()
+            .filter_map(|s| match s {
+                Sent::At(_, b) if b[0] & 0xF0 == 0x90 => Some((b[1], b[0] & 0x0F)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ons, [(36, 0), (38, 1), (42, 2), (51, 9)], "{sent:?}");
+        // Each note-off is on the channel of its note-on.
+        let offs: Vec<(u8, u8)> = sent
+            .iter()
+            .filter_map(|s| match s {
+                Sent::At(_, b) if b[0] & 0xF0 == 0x80 => Some((b[1], b[0] & 0x0F)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(offs, ons);
+    }
+
+    #[test]
+    fn routing_nothing_is_the_kit_as_before() {
+        assert_eq!(kit_notes().with_instrument_channels([]), kit_notes());
+        assert_eq!(kit_notes().channels_used(), 1 << 9);
+        assert_eq!(routed_kit().channels_used(), (1 << 0) | (1 << 1) | (1 << 2) | (1 << 9));
+    }
+
+    #[test]
+    fn silencing_ends_every_channel_the_drum_notes_use() {
+        let ring = Arc::new(MidiRing::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 5, 100);
+        pump.drums = Some(routed_kit());
+        ring.silence.store(true, Ordering::Relaxed);
+        pump.drain(1.0);
+        assert_eq!(
+            *log.lock().unwrap(),
+            [Sent::AllOff(5), Sent::AllOff(0), Sent::AllOff(1), Sent::AllOff(2), Sent::AllOff(9)],
+        );
+    }
+
+    #[test]
+    fn switching_the_drums_off_ends_every_channel_the_old_notes_used() {
+        let ring = Arc::new(MidiRing::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 5, 100);
+        pump.drums = Some(routed_kit());
+        pump.apply_drums(None);
+        assert_eq!(
+            *log.lock().unwrap(),
+            [Sent::AllOff(0), Sent::AllOff(1), Sent::AllOff(2), Sent::AllOff(9)],
+        );
     }
 
     /// Plays `notation` as the score, with `options`, for `seconds`, the drum

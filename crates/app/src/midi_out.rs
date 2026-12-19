@@ -7,6 +7,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use grooph_audio::{Audio, DrumMidi, DrumNotes};
+use grooph_measure::Instrument;
 use grooph_midi::{MidiOutPort, MidiOutput, TimedMidiSink};
 use log::warn;
 
@@ -47,9 +48,22 @@ pub(crate) fn drum_key(settings: &MidiOutSettings, drum_map: &[DrumMapEntry]) ->
         let notes = DrumNotes::new(
             settings.wire_drum_channel(),
             drum_map.iter().map(|e| (e.instrument, e.technique, e.note)),
-        );
+        )
+        .with_instrument_channels(settings.wire_instrument_channels());
         (notes, settings.drum_port.is_some())
     })
+}
+
+/// The instruments of a drum map, each once, in the map's order: the ones
+/// the drum score's per-instrument channels are set for.
+pub(crate) fn drum_instruments(drum_map: &[DrumMapEntry]) -> Vec<Instrument> {
+    let mut instruments: Vec<Instrument> = Vec::new();
+    for entry in drum_map {
+        if !instruments.contains(&entry.instrument) {
+            instruments.push(entry.instrument);
+        }
+    }
+    instruments
 }
 
 /// What the audio's MIDI must be told: a new chord sink (which restarts the
@@ -295,6 +309,33 @@ mod tests {
         let kept = lock(&shared);
         assert_eq!(kept.sent, [(1.5, vec![0x90, 60, 100])]);
         assert_eq!(kept.off, [3]);
+    }
+
+    #[test]
+    fn the_drum_instruments_are_the_maps_each_once_in_its_order() {
+        let instruments = drum_instruments(GM_DRUM_MAP);
+        assert!(instruments.contains(&Instrument::Kick));
+        assert!(instruments.contains(&Instrument::HiHat));
+        assert!(instruments.iter().enumerate().all(|(i, x)| !instruments[..i].contains(x)));
+        assert_eq!(instruments.first(), GM_DRUM_MAP.first().map(|e| &e.instrument));
+    }
+
+    #[test]
+    fn the_drum_key_routes_each_instrument_on_its_channel_only_with_the_option_on() {
+        let routed = MidiOutSettings {
+            drum_score: true,
+            channel_per_instrument: true,
+            instrument_channels: vec![(Instrument::Kick, 2)],
+            ..Default::default()
+        };
+        let (drums, _) = drum_key(&routed, GM_DRUM_MAP).expect("the drum score is on");
+        // The kick on channel 2 (0-based 1); every other instrument on the drum channel 10.
+        assert_eq!(drums.channels_used(), (1 << 1) | (1 << 9));
+        assert_eq!(drums.note_of(Instrument::Kick, Technique::Normal), Some(35));
+        // With the option off, the same settings are the drum score as before.
+        let off = MidiOutSettings { channel_per_instrument: false, ..routed };
+        let plain = MidiOutSettings { drum_score: true, ..Default::default() };
+        assert_eq!(drum_key(&off, GM_DRUM_MAP), drum_key(&plain, GM_DRUM_MAP));
     }
 
     #[test]
