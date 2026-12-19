@@ -42,7 +42,7 @@ use editing::Modification;
 use either::Either;
 use grid::DEFAULT_GRID;
 pub use head::{Head, Heads, Instrument, Technique};
-pub use score::{Cursor, EmptyScore, HiddenRests, MeasureIdx, Score, StaffKind};
+pub use score::{Cursor, HiddenRests, InvalidScore, MeasureIdx, Score, StaffKind};
 use std::fmt::{Debug, Formatter};
 pub use sticking::Sticking;
 pub use strum::{ChordStyle, Stroke, StrokeDirection, StrumError, StrumPattern};
@@ -105,6 +105,8 @@ pub enum InvalidMeasure {
     /// The tuplet group starting at `idx` is one beat or does not fill its
     /// span.
     TupletGroupLength { idx: BeatIdx, ticks: u64, expected: u32 },
+    /// The tempo change is outside the tempo range (#385).
+    TempoOutOfRange { bpm: u32 },
 }
 
 impl std::fmt::Display for InvalidMeasure {
@@ -129,6 +131,12 @@ impl std::fmt::Display for InvalidMeasure {
             Self::TupletGroupLength { idx, ticks, expected } => {
                 write!(f, "the tuplet group at beat {idx} spans {ticks} ticks, not {expected}")
             }
+            Self::TempoOutOfRange { bpm } => write!(
+                f,
+                "tempo {bpm} is outside {}-{}",
+                crate::tempo::MIN_BPM,
+                crate::tempo::MAX_BPM
+            ),
         }
     }
 }

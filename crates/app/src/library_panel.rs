@@ -297,7 +297,7 @@ pub(crate) enum SaveAs {
 fn pattern_summary(pattern: &SavedPattern) -> String {
     let bars = pattern.score.len();
     let bars = if bars == 1 { "1 bar".to_owned() } else { format!("{bars} bars") };
-    format!("{bars} · {} BPM", pattern.bpm)
+    format!("{bars} · {} BPM", pattern.score.start_bpm())
 }
 
 impl Grooph {

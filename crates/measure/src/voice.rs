@@ -35,6 +35,9 @@ pub type VoiceIdx = usize;
 pub struct Measure {
     /// Never empty; every voice in the same meter.
     voices: Vec<VoiceBar>,
+    /// The tempo change on its downbeat (#385), within
+    /// [`crate::tempo::MIN_BPM`]..=[`crate::tempo::MAX_BPM`].
+    tempo: Option<u32>,
 }
 
 /// One voice of a [`Measure`]: a sequence of beats filling its meter.
@@ -64,6 +67,9 @@ struct RawMeasure {
     beats: Option<Vec<StoredBeat>>,
     #[serde(flatten)]
     anchors: OldAnchors,
+    /// Saved only with a tempo change (#385), as a bare number.
+    #[serde(default, deserialize_with = "present")]
+    tempo: Option<u32>,
 }
 
 /// A [`VoiceBar`] as saved.
@@ -100,7 +106,12 @@ impl TryFrom<RawMeasure> for Measure {
     type Error = InvalidMeasure;
 
     fn try_from(raw: RawMeasure) -> Result<Self, Self::Error> {
-        let RawMeasure { time_signature, voices, beats, anchors } = raw;
+        let RawMeasure { time_signature, voices, beats, anchors, tempo } = raw;
+        if let Some(bpm) = tempo
+            && !(crate::tempo::MIN_BPM..=crate::tempo::MAX_BPM).contains(&bpm)
+        {
+            return Err(InvalidMeasure::TempoOutOfRange { bpm });
+        }
         let voices = match (voices, beats) {
             (Some(voices), _) if !voices.is_empty() => voices,
             (_, Some(beats)) => vec![RawVoice { beats, anchors }],
@@ -110,7 +121,7 @@ impl TryFrom<RawMeasure> for Measure {
             .into_iter()
             .map(|voice| VoiceBar::checked(voice, time_signature))
             .collect::<Result<_, _>>()?;
-        Ok(Measure { voices })
+        Ok(Measure { voices, tempo })
     }
 }
 
@@ -118,9 +129,12 @@ impl Serialize for Measure {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // A map, like the measures saved before voices.
         use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(2))?;
+        let mut map = serializer.serialize_map(Some(2 + usize::from(self.tempo.is_some())))?;
         map.serialize_entry("time_signature", &self.time_signature())?;
         map.serialize_entry("voices", &self.voices)?;
+        if let Some(bpm) = self.tempo {
+            map.serialize_entry("tempo", &bpm)?;
+        }
         map.end()
     }
 }
@@ -261,7 +275,24 @@ impl Measure {
 
     /// A measure of one voice, a note or a rest on every beat unit.
     pub fn new_init(time_signature: TimeSignature, init: BeatKind) -> Self {
-        Measure { voices: vec![VoiceBar::new_init(time_signature, init)] }
+        Measure { voices: vec![VoiceBar::new_init(time_signature, init)], tempo: None }
+    }
+
+    /// The tempo change on this bar's downbeat (quarters per minute), if
+    /// it has one (#385).
+    pub fn tempo_change(&self) -> Option<u32> {
+        self.tempo
+    }
+
+    /// Set or clear the bar's tempo change. Only [`crate::Score`] calls
+    /// it, so the score's tempo rule holds.
+    pub(crate) fn set_tempo_change(&mut self, bpm: Option<u32>) {
+        self.tempo = bpm;
+    }
+
+    /// The measure without its tempo change.
+    pub fn without_tempo_change(self) -> Self {
+        Measure { tempo: None, ..self }
     }
 
     /// The voices, the first one upper.
@@ -295,7 +326,7 @@ impl Measure {
 
     /// Voice `voice` alone, as a measure of its own, if there is one.
     pub fn single_voice(&self, voice: VoiceIdx) -> Option<Measure> {
-        self.voices.get(voice).map(|v| Measure { voices: vec![v.clone()] })
+        self.voices.get(voice).map(|v| Measure { voices: vec![v.clone()], tempo: None })
     }
 
     /// Voice `voice` all `init` again, a note or a rest on every beat unit;
@@ -309,7 +340,10 @@ impl Measure {
 
     /// A measure of rests in `time_signature`, as many voices as this one.
     pub fn empty_like(&self, time_signature: TimeSignature) -> Self {
-        Measure { voices: vec![VoiceBar::new_init(time_signature, Rest); self.voices.len()] }
+        Measure {
+            voices: vec![VoiceBar::new_init(time_signature, Rest); self.voices.len()],
+            tempo: self.tempo,
+        }
     }
 
     /// The voice a new head of `instrument` goes to in this measure when it
@@ -521,5 +555,91 @@ impl Debug for Measure {
             voice.fmt(f)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notation::parse_score;
+
+    fn bar(text: &str) -> Measure {
+        parse_score(text).unwrap().into_measures().remove(0)
+    }
+
+    /// A measure as saved before #385, without `tempo`.
+    const SAVED_BEFORE_TEMPOS: &str = r#"{"time_signature":(beats:2,beat_unit:4),"voices":[{"beats":[(duration:Simple(Half),heads:[(instrument:Rhythm)])]}]}"#;
+
+    #[test]
+    fn a_measure_with_a_tempo_change_round_trips_through_serde() {
+        let mut m = bar("2/4 h");
+        m.set_tempo_change(Some(96));
+        let text = ron::to_string(&m).unwrap();
+        assert!(text.ends_with(r#","tempo":96}"#), "{text}");
+        let back: Measure = ron::from_str(&text).unwrap();
+        assert_eq!(back.tempo_change(), Some(96));
+        assert_eq!(back, m);
+    }
+
+    #[test]
+    fn a_measure_saved_without_a_tempo_reads_as_no_change() {
+        let m: Measure = ron::from_str(SAVED_BEFORE_TEMPOS).unwrap();
+        assert_eq!(m.tempo_change(), None);
+    }
+
+    #[test]
+    fn a_tempo_change_outside_20_to_300_does_not_load() {
+        for bpm in [0, 19, 301] {
+            let text = SAVED_BEFORE_TEMPOS.replacen("]}]}", &format!("]}}],\"tempo\":{bpm}}}"), 1);
+            assert!(ron::from_str::<Measure>(&text).is_err(), "tempo {bpm} loaded: {text}");
+        }
+    }
+
+    #[test]
+    fn the_tempo_change_is_part_of_a_measures_equality() {
+        let plain = bar("2/4 h");
+        let mut marked = plain.clone();
+        marked.set_tempo_change(Some(96));
+        assert_ne!(marked, plain);
+        assert_eq!(marked.without_tempo_change(), plain);
+    }
+
+    #[test]
+    fn every_edit_of_a_bar_keeps_its_tempo_change() {
+        let mut m = bar("4/4 S-H:e H:e H:q H:h ; K:q K:q K:h");
+        m.set_tempo_change(Some(132));
+        let mut cleaned = m.clone();
+        cleaned.clean_up();
+        assert_eq!(cleaned.tempo_change(), Some(132), "clean up");
+        assert_eq!(m.cleaned_up().tempo_change(), Some(132), "cleaned up");
+        let voicing = Voicing::default();
+        assert_eq!(m.revoiced(&voicing).unwrap().tempo_change(), Some(132), "revoiced");
+        let switched = m.with_voice_switched(Instrument::Kick, 0, false, 2).unwrap();
+        assert_eq!(switched.tempo_change(), Some(132), "voice switched");
+        assert_eq!(m.empty_like(TimeSignature::THREE_FOUR).tempo_change(), Some(132), "empty like");
+        let mut refit = m.clone();
+        refit.set_time_signature(TimeSignature::new(2, 2)).unwrap();
+        assert_eq!(refit.tempo_change(), Some(132), "new meter");
+    }
+
+    #[test]
+    fn law_measure_serde_roundtrip_over_random_measures() {
+        use crate::generator::{GeneratorSettings, Rng, generate_measure};
+        for seed in 0..60 {
+            let mut rng = Rng::new(seed);
+            let plain = generate_measure(&GeneratorSettings::default(), &mut rng).unwrap();
+            // Without a change: the same text as a measure saved before #385.
+            let text = ron::to_string(&plain).unwrap();
+            assert!(!text.contains("tempo"), "seed {seed}: {text}");
+            let back: Measure = ron::from_str(&text).unwrap();
+            assert_eq!(back, plain, "seed {seed}");
+            assert_eq!(back.tempo_change(), None, "seed {seed}");
+            // With a change.
+            let mut marked = plain.clone();
+            marked.set_tempo_change(Some(20 + rng.below(281) as u32));
+            let back: Measure = ron::from_str(&ron::to_string(&marked).unwrap()).unwrap();
+            assert_eq!(back, marked, "seed {seed}");
+            assert_eq!(back.tempo_change(), marked.tempo_change(), "seed {seed}");
+        }
     }
 }

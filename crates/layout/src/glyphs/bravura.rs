@@ -63,6 +63,8 @@ pub const REST_16TH: Glyph =
     Glyph { ch: '\u{E4E7}', advance: 1.28, sw: [0.0, -2.0], ne: [1.28, 0.716] };
 pub const REST_32ND: Glyph =
     Glyph { ch: '\u{E4E8}', advance: 1.452, sw: [0.0, -2.0], ne: [1.452, 1.704] };
+pub const METRONOME_NOTE_QUARTER_UP: Glyph =
+    Glyph { ch: '\u{ECA5}', advance: 1.328, sw: [0.0, -0.564], ne: [1.328, 2.752] };
 pub const TIME_SIG_0: Glyph =
     Glyph { ch: '\u{E080}', advance: 1.88, sw: [0.08, -1.0], ne: [1.8, 1.004] };
 pub const TIME_SIG_1: Glyph =

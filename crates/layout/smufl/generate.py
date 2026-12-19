@@ -48,6 +48,7 @@ GLYPHS = [
     ("REST_8TH", "rest8th", 0xE4E6),
     ("REST_16TH", "rest16th", 0xE4E7),
     ("REST_32ND", "rest32nd", 0xE4E8),
+    ("METRONOME_NOTE_QUARTER_UP", "metNoteQuarterUp", 0xECA5),
 ]
 GLYPHS += [(f"TIME_SIG_{d}", f"timeSig{d}", 0xE080 + d) for d in range(10)]
 GLYPHS += [(f"TUPLET_{d}", f"tuplet{d}", 0xE880 + d) for d in range(10)]

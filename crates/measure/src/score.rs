@@ -1,4 +1,5 @@
 use crate::grid::DEFAULT_GRID;
+use crate::tempo::{DEFAULT_BPM, MAX_BPM, MIN_BPM};
 use crate::{BeatIdx, Instrument, Measure, VoiceBar, VoiceIdx, Voicing};
 use serde::{Deserialize, Serialize};
 
@@ -8,7 +9,8 @@ pub type MeasureIdx = usize;
 ///
 /// Invariant: `measures` is never empty. The field is private so that only
 /// the constructors and mutators here, which uphold it, change the list;
-/// deserializing checks it (see [`EmptyScore`]).
+/// deserializing checks it (see [`InvalidScore`]). Its tempo changes keep
+/// the tempo rule (see [`Score::keep_tempo_rule`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawScore")]
 pub struct Score {
@@ -22,6 +24,8 @@ pub struct Score {
     /// Whose rests the kit's staff leaves out in bars of two voices.
     #[serde(default, skip_serializing_if = "HiddenRests::is_none")]
     pub hidden_rests: HiddenRests,
+    /// The tempo of the bars before the first tempo change (#385).
+    start_bpm: u32,
     measures: Vec<Measure>,
 }
 
@@ -83,34 +87,57 @@ struct RawScore {
     voicing: Voicing,
     #[serde(default)]
     hidden_rests: HiddenRests,
+    /// Missing in a score saved before #385: the default tempo.
+    #[serde(default = "default_bpm")]
+    start_bpm: u32,
     measures: Vec<Measure>,
 }
 
-/// A saved score without measures.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EmptyScore;
+fn default_bpm() -> u32 {
+    DEFAULT_BPM
+}
 
-impl std::fmt::Display for EmptyScore {
+/// A saved score that does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidScore {
+    /// It has no measures.
+    Empty,
+    /// Its start tempo is outside the tempo range.
+    TempoOutOfRange { bpm: u32 },
+}
+
+impl std::fmt::Display for InvalidScore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a score needs at least one measure")
+        match self {
+            Self::Empty => f.write_str("a score needs at least one measure"),
+            Self::TempoOutOfRange { bpm } => {
+                write!(f, "start tempo {bpm} is outside {MIN_BPM}-{MAX_BPM}")
+            }
+        }
     }
 }
 
-impl std::error::Error for EmptyScore {}
+impl std::error::Error for InvalidScore {}
 
 impl TryFrom<RawScore> for Score {
-    type Error = EmptyScore;
+    type Error = InvalidScore;
 
     fn try_from(raw: RawScore) -> Result<Self, Self::Error> {
         if raw.measures.is_empty() {
-            return Err(EmptyScore);
+            return Err(InvalidScore::Empty);
         }
-        Ok(Self {
+        if !(MIN_BPM..=MAX_BPM).contains(&raw.start_bpm) {
+            return Err(InvalidScore::TempoOutOfRange { bpm: raw.start_bpm });
+        }
+        let mut score = Self {
             staff: raw.staff,
             voicing: raw.voicing,
             hidden_rests: raw.hidden_rests,
+            start_bpm: raw.start_bpm,
             measures: raw.measures,
-        })
+        };
+        score.keep_tempo_rule();
+        Ok(score)
     }
 }
 
@@ -118,12 +145,15 @@ impl Score {
     /// `measures` on one line. Panics if there are none.
     pub fn new(measures: Vec<Measure>) -> Self {
         assert!(!measures.is_empty(), "a score needs at least one measure");
-        Self {
+        let mut score = Self {
             staff: StaffKind::Line,
             voicing: Voicing::default(),
             hidden_rests: HiddenRests::None,
+            start_bpm: DEFAULT_BPM,
             measures,
-        }
+        };
+        score.keep_tempo_rule();
+        score
     }
 
     /// The score on `staff` instead.
@@ -197,6 +227,75 @@ impl Score {
         })
     }
 
+    /// The tempo of the bars before the first tempo change (#385).
+    pub fn start_bpm(&self) -> u32 {
+        self.start_bpm
+    }
+
+    /// Set the start tempo, kept within the tempo range; whether it
+    /// changed. Never touches a change.
+    pub fn set_start_bpm(&mut self, bpm: u32) -> bool {
+        let bpm = bpm.clamp(MIN_BPM, MAX_BPM);
+        let changed = bpm != self.start_bpm;
+        self.start_bpm = bpm;
+        changed
+    }
+
+    /// The tempo change on bar `idx`, if it has one.
+    pub fn tempo_change(&self, idx: MeasureIdx) -> Option<u32> {
+        self.measures.get(idx).and_then(Measure::tempo_change)
+    }
+
+    /// Set or clear the tempo change of bar `idx` (a tempo kept within the
+    /// tempo range), then keep the tempo rule; whether the score changed.
+    /// Bar 0 never gets one, and a change equal to the change before is
+    /// none: the bar plays that one anyway.
+    pub fn set_tempo_change(&mut self, idx: MeasureIdx, bpm: Option<u32>) -> bool {
+        if idx == 0 || idx >= self.measures.len() {
+            return false;
+        }
+        let before: Vec<Option<u32>> = self.measures.iter().map(Measure::tempo_change).collect();
+        self.measures[idx].set_tempo_change(bpm.map(|b| b.clamp(MIN_BPM, MAX_BPM)));
+        self.keep_tempo_rule();
+        self.measures.iter().map(Measure::tempo_change).ne(before)
+    }
+
+    /// The written tempo in force at bar `idx`: the start tempo before the
+    /// first change.
+    pub fn tempo_at(&self, idx: MeasureIdx) -> u32 {
+        self.measures
+            .iter()
+            .take(idx + 1)
+            .rev()
+            .find_map(Measure::tempo_change)
+            .unwrap_or(self.start_bpm)
+    }
+
+    /// The first bar with a tempo change.
+    pub fn first_tempo_change(&self) -> Option<MeasureIdx> {
+        self.measures.iter().position(|m| m.tempo_change().is_some())
+    }
+
+    /// Whether any bar has a tempo change.
+    pub fn has_tempo_changes(&self) -> bool {
+        self.first_tempo_change().is_some()
+    }
+
+    /// The tempo rule: no change on bar 0, none equal to the change before.
+    /// The first change is compared with no other, not even the start
+    /// tempo. Idempotent.
+    pub fn keep_tempo_rule(&mut self) {
+        let mut last = None;
+        for (idx, m) in self.measures.iter_mut().enumerate() {
+            match m.tempo_change() {
+                Some(_) if idx == 0 => m.set_tempo_change(None),
+                Some(bpm) if last == Some(bpm) => m.set_tempo_change(None),
+                Some(bpm) => last = Some(bpm),
+                None => {}
+            }
+        }
+    }
+
     /// The measures, taken out of the score: at least one.
     pub fn into_measures(self) -> Vec<Measure> {
         self.measures
@@ -205,23 +304,29 @@ impl Score {
     /// Add `measure` at the end.
     pub fn push(&mut self, measure: Measure) {
         self.measures.push(measure);
+        self.keep_tempo_rule();
     }
 
     /// Add `measure` at `idx`, shifting the ones after it. Panics if `idx`
     /// is past the end, like [`Vec::insert`].
     pub fn insert(&mut self, idx: MeasureIdx, measure: Measure) {
         self.measures.insert(idx, measure);
+        self.keep_tempo_rule();
     }
 
     /// Take out measure `idx`; `None`, and no change, if it is the only one
     /// or there is no such measure.
     pub fn remove(&mut self, idx: MeasureIdx) -> Option<Measure> {
-        (self.measures.len() > 1 && idx < self.measures.len()).then(|| self.measures.remove(idx))
+        let removed = (self.measures.len() > 1 && idx < self.measures.len())
+            .then(|| self.measures.remove(idx));
+        self.keep_tempo_rule();
+        removed
     }
 
     /// Keep the first `len` measures, and always the first one.
     pub fn truncate(&mut self, len: usize) {
         self.measures.truncate(len.max(1));
+        self.keep_tempo_rule();
     }
 
     pub fn single(measure: Measure) -> Self {
@@ -569,6 +674,7 @@ mod tests {
             staff: StaffKind::Line,
             voicing: Voicing::default(),
             hidden_rests: HiddenRests::None,
+            start_bpm: DEFAULT_BPM,
             measures: Vec::new(),
         };
         assert_eq!(empty.clamp_cursor(Cursor::in_voice(3, 1, 2)), Cursor::start());
@@ -582,5 +688,286 @@ mod tests {
         assert_eq!(score.clamp_cursor(Cursor::in_voice(1, 1, 1)), Cursor::in_voice(1, 0, 1));
         assert_eq!(score.clamp_cursor(Cursor::in_voice(7, 0, 0)), Cursor::at(1, 0));
         assert_eq!(score.voice_at(Cursor::in_voice(0, 1, 0)).beats().len(), 2);
+    }
+
+    // #385: tempo changes per bar and the score's start tempo.
+
+    /// `n` bars of 4/4 quarters at a start tempo of 100.
+    fn quarter_bars(n: usize) -> Score {
+        let text = ["4/4 q q q q"]
+            .into_iter()
+            .chain(std::iter::repeat_n("q q q q", n - 1))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let mut score = crate::notation::parse_score(&text).unwrap();
+        score.set_start_bpm(100);
+        score
+    }
+
+    /// The tempo change of every bar.
+    fn changes(score: &Score) -> Vec<Option<u32>> {
+        (0..score.len()).map(|i| score.tempo_change(i)).collect()
+    }
+
+    /// Panics unless bar 0 has no change and no change equals the one before.
+    fn assert_tempo_rule(score: &Score, context: &str) {
+        assert_eq!(score.tempo_change(0), None, "a change on bar 1: {context}");
+        let mut last = None;
+        for (i, change) in changes(score).into_iter().enumerate() {
+            if let Some(bpm) = change {
+                assert_ne!(Some(bpm), last, "bar {} repeats the change before: {context}", i + 1);
+                last = Some(bpm);
+            }
+        }
+    }
+
+    #[test]
+    fn setting_a_change_equal_to_the_previous_change_writes_nothing() {
+        let mut score = quarter_bars(4);
+        assert!(score.set_tempo_change(1, Some(120)));
+        assert!(!score.set_tempo_change(3, Some(120)));
+        assert_eq!(changes(&score), [None, Some(120), None, None]);
+    }
+
+    #[test]
+    fn removing_the_change_between_two_equal_ones_removes_the_later_one_too() {
+        let mut score = quarter_bars(5);
+        score.set_tempo_change(1, Some(120));
+        score.set_tempo_change(2, Some(130));
+        score.set_tempo_change(3, Some(120));
+        assert_eq!(changes(&score), [None, Some(120), Some(130), Some(120), None]);
+        assert!(score.set_tempo_change(2, None));
+        assert_eq!(changes(&score), [None, Some(120), None, None, None]);
+    }
+
+    #[test]
+    fn a_first_change_equal_to_the_start_tempo_is_kept() {
+        let mut score = quarter_bars(3);
+        assert!(score.set_tempo_change(2, Some(100)));
+        assert_eq!(changes(&score), [None, None, Some(100)]);
+    }
+
+    #[test]
+    fn changing_the_start_tempo_removes_no_change() {
+        let mut score = quarter_bars(3);
+        score.set_tempo_change(1, Some(120));
+        assert!(score.set_start_bpm(120));
+        assert_eq!(score.start_bpm(), 120);
+        assert_eq!(changes(&score), [None, Some(120), None]);
+    }
+
+    #[test]
+    fn bar_one_never_takes_a_tempo_change() {
+        let mut score = quarter_bars(2);
+        assert!(!score.set_tempo_change(0, Some(90)));
+        assert_eq!(changes(&score), [None, None]);
+        assert_eq!(score.tempo_at(0), 100);
+    }
+
+    #[test]
+    fn deleting_bar_one_drops_bar_twos_change_and_keeps_the_start_tempo() {
+        let mut score = quarter_bars(3);
+        score.set_tempo_change(1, Some(120));
+        score.remove(0);
+        assert_eq!(changes(&score), [None, None]);
+        assert_eq!(score.start_bpm(), 100);
+    }
+
+    #[test]
+    fn inserting_a_bar_before_a_change_moves_the_change_along() {
+        let mut score = quarter_bars(3);
+        score.set_tempo_change(2, Some(120));
+        score.insert(1, Measure::new(TimeSignature::FOUR_FOUR));
+        assert_eq!(changes(&score), [None, None, None, Some(120)]);
+    }
+
+    #[test]
+    fn a_duplicated_bar_does_not_copy_the_change_but_plays_the_same_tempo() {
+        let mut score = quarter_bars(3);
+        score.set_tempo_change(1, Some(120));
+        let copy = score.measures()[1].clone();
+        score.insert(2, copy);
+        assert_eq!(changes(&score), [None, Some(120), None, None]);
+        assert_eq!(score.tempo_at(2), 120);
+    }
+
+    #[test]
+    fn deleting_a_bar_removes_its_change_and_the_bars_after_play_the_tempo_before() {
+        let mut score = quarter_bars(4);
+        score.set_tempo_change(1, Some(120));
+        score.set_tempo_change(2, Some(130));
+        score.remove(2);
+        assert_eq!(changes(&score), [None, Some(120), None]);
+        assert_eq!(score.tempo_at(2), 120);
+    }
+
+    #[test]
+    fn an_appended_bar_has_no_tempo_change() {
+        let mut score = quarter_bars(4);
+        score.set_tempo_change(3, Some(120));
+        let last = score.measures()[3].empty_like(TimeSignature::FOUR_FOUR);
+        score.push(last);
+        assert_eq!(changes(&score), [None, None, None, Some(120), None]);
+    }
+
+    #[test]
+    fn tempo_at_is_the_start_tempo_before_the_first_change_then_the_change_in_force() {
+        let mut score = quarter_bars(5);
+        score.set_tempo_change(2, Some(120));
+        score.set_tempo_change(4, Some(90));
+        let tempos: Vec<u32> = (0..5).map(|i| score.tempo_at(i)).collect();
+        assert_eq!(tempos, [100, 100, 120, 120, 90]);
+        assert_eq!(score.first_tempo_change(), Some(2));
+        assert!(score.has_tempo_changes());
+        assert!(!quarter_bars(2).has_tempo_changes());
+    }
+
+    /// Two bars of 2/4 as saved before #385, without `start_bpm` and `tempo`.
+    const SAVED_BEFORE_TEMPOS: &str = r#"(measures:[{"time_signature":(beats:2,beat_unit:4),"voices":[{"beats":[(duration:Simple(Quarter),heads:[(instrument:Rhythm)]),(duration:Simple(Quarter),heads:[(instrument:Rhythm)])]}]},{"time_signature":(beats:2,beat_unit:4),"voices":[{"beats":[(duration:Simple(Eighth),heads:[(instrument:Rhythm)]),(duration:Simple(Eighth),heads:[(instrument:Rhythm)]),(duration:Simple(Quarter),heads:[(instrument:Rhythm)])]}]}])"#;
+
+    #[test]
+    fn a_score_with_a_start_tempo_and_a_change_saves_as_its_golden_ron() {
+        let mut score = crate::notation::parse_score("2/4 q q | e e q").unwrap();
+        score.set_start_bpm(96);
+        score.set_tempo_change(1, Some(120));
+        let golden = r#"(start_bpm:96,measures:[{"time_signature":(beats:2,beat_unit:4),"voices":[{"beats":[(duration:Simple(Quarter),heads:[(instrument:Rhythm)]),(duration:Simple(Quarter),heads:[(instrument:Rhythm)])]}]},{"time_signature":(beats:2,beat_unit:4),"voices":[{"beats":[(duration:Simple(Eighth),heads:[(instrument:Rhythm)]),(duration:Simple(Eighth),heads:[(instrument:Rhythm)]),(duration:Simple(Quarter),heads:[(instrument:Rhythm)])]}],"tempo":120}])"#;
+        assert_eq!(ron::to_string(&score).unwrap(), golden);
+        assert_eq!(ron::from_str::<Score>(golden).unwrap(), score);
+    }
+
+    #[test]
+    fn a_score_saved_before_start_tempos_loads_at_120_without_changes() {
+        let score: Score = ron::from_str(SAVED_BEFORE_TEMPOS).unwrap();
+        assert_eq!(score.start_bpm(), crate::tempo::DEFAULT_BPM);
+        assert_eq!(changes(&score), [None, None]);
+    }
+
+    #[test]
+    fn a_start_tempo_out_of_range_does_not_load() {
+        for bpm in [19, 301] {
+            let text =
+                SAVED_BEFORE_TEMPOS.replacen("(measures", &format!("(start_bpm:{bpm},measures"), 1);
+            assert!(ron::from_str::<Score>(&text).is_err(), "start_bpm {bpm} loaded");
+        }
+    }
+
+    #[test]
+    fn loading_drops_a_change_on_bar_one_and_changes_equal_to_the_one_before() {
+        // Bar 1 at 90 (never a change), bars 2 and 3 both 120 (the later is redundant).
+        let bar = r#"{"time_signature":(beats:2,beat_unit:4),"voices":[{"beats":[(duration:Simple(Half),heads:[(instrument:Rhythm)])]}]"#;
+        let text = format!(
+            "(measures:[{bar},\"tempo\":90}},{bar},\"tempo\":120}},{bar},\"tempo\":120}}])"
+        );
+        let score: Score = ron::from_str(&text).unwrap();
+        assert_eq!(changes(&score), [None, Some(120), None]);
+    }
+
+    /// A random score of 1 to 8 bars from the generator, with random tempo
+    /// changes written on its measures without the rule.
+    fn random_unruly_score(rng: &mut crate::generator::Rng) -> Score {
+        use crate::generator::{GeneratorSettings, generate_score};
+        let settings = GeneratorSettings { bars: 1 + rng.below(8), ..GeneratorSettings::default() };
+        let mut measures = generate_score(&settings, rng).unwrap().into_measures();
+        for m in &mut measures {
+            let tempo = [None, None, Some(90), Some(120), Some(140)][rng.below(5)];
+            m.set_tempo_change(tempo);
+        }
+        Score {
+            staff: StaffKind::Line,
+            voicing: Voicing::default(),
+            hidden_rests: HiddenRests::None,
+            start_bpm: 20 + rng.below(281) as u32,
+            measures,
+        }
+    }
+
+    #[test]
+    fn law_tempo_rule_holds_after_every_score_operation() {
+        use crate::generator::Rng;
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let mut score = random_unruly_score(&mut rng);
+            score.keep_tempo_rule();
+            assert_tempo_rule(&score, &format!("seed {seed}, start"));
+            for step in 0..20 {
+                let n = score.len();
+                let idx = rng.below(n);
+                let tempo = [None, Some(90), Some(100), Some(120), Some(140)][rng.below(5)];
+                match rng.below(7) {
+                    0 => {
+                        score.set_tempo_change(idx, tempo);
+                    }
+                    1 => {
+                        score.set_start_bpm([90, 100, 120, 140][rng.below(4)]);
+                    }
+                    2 => {
+                        let copy = score.measures()[idx].clone();
+                        score.insert(idx + 1, copy);
+                    }
+                    3 => {
+                        score.remove(idx);
+                    }
+                    4 => {
+                        let last = &score.measures()[n - 1];
+                        let empty = last.empty_like(last.time_signature());
+                        score.push(empty);
+                    }
+                    5 => score.truncate(rng.below(n) + 1),
+                    _ => {
+                        let raw = ron::to_string(&score).unwrap();
+                        score = ron::from_str(&raw).unwrap();
+                    }
+                }
+                assert_tempo_rule(&score, &format!("seed {seed}, step {step}"));
+            }
+            let text = crate::notation::format_score_with_tempo(&score).unwrap();
+            assert_tempo_rule(
+                &crate::notation::parse_score(&text).unwrap(),
+                &format!("seed {seed}, parsed"),
+            );
+        }
+    }
+
+    #[test]
+    fn law_tempo_rule_idempotent_over_random_scores() {
+        use crate::generator::Rng;
+        for seed in 0..40 {
+            let mut once = random_unruly_score(&mut Rng::new(seed));
+            once.keep_tempo_rule();
+            let mut twice = once.clone();
+            twice.keep_tempo_rule();
+            assert_eq!(twice, once, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn law_start_tempo_keeps_changes_over_random_scores() {
+        use crate::generator::Rng;
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let mut score = random_unruly_score(&mut rng);
+            score.keep_tempo_rule();
+            let before = changes(&score);
+            for bpm in [20, 90, 120, 140, 300] {
+                score.set_start_bpm(bpm);
+                assert_eq!(changes(&score), before, "seed {seed}, start {bpm}");
+            }
+        }
+    }
+
+    #[test]
+    fn law_score_serde_roundtrip_over_random_scores() {
+        use crate::generator::Rng;
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let mut score = random_unruly_score(&mut rng);
+            score.keep_tempo_rule();
+            score.set_start_bpm(20 + rng.below(281) as u32);
+            let back: Score = ron::from_str(&ron::to_string(&score).unwrap()).unwrap();
+            assert_eq!(back, score, "seed {seed}");
+            assert_eq!(back.start_bpm(), score.start_bpm(), "seed {seed}");
+        }
+        let old: Score = ron::from_str(SAVED_BEFORE_TEMPOS).unwrap();
+        assert_eq!(old.start_bpm(), crate::tempo::DEFAULT_BPM);
     }
 }
