@@ -41,11 +41,13 @@ mod songs_panel;
 mod staff_cache;
 mod state;
 mod style;
+mod sync_panel;
 #[cfg(test)]
 mod test_support;
 mod tokens;
 mod tool_palette;
 pub mod tools;
+mod transport_sync;
 mod undo;
 mod update_check;
 mod voicing_picker;
@@ -498,6 +500,8 @@ impl App for Grooph {
             }
         }
 
+        // The device's transport and clock first: they start, stop and steer the playback.
+        self.sync_frame(grooph_clock::now_seconds());
         let audio_state = self.audio_state();
 
         // If we should be playing audio but have no audio engine, try to create it (works after user gesture on iOS)
@@ -506,6 +510,7 @@ impl App for Grooph {
             self.playback_ctl.audio = grooph_audio::Audio::new(self.page_bpm(self.document()));
             // A new engine has no chord sink yet: `sync_chord_midi` gives it one.
             self.playback_ctl.midi.output_applied = None;
+            self.playback_ctl.midi.drum_applied = None;
             if let Some(audio) = &mut self.playback_ctl.audio {
                 audio.set_seed(crate::platform::random_seed());
             }
@@ -513,8 +518,12 @@ impl App for Grooph {
 
         // A saved MIDI out port is reconnected once the output can list ports
         // (on the web, after the browser granted access).
+        // A saved drum port waits for its own access too.
+        let drum_ready = self.playback_ctl.devices.midi_out.drum_port.is_none()
+            || self.drum_midi_out().is_none_or(|output| crate::midi_out::lock(output).is_ready());
         if self.playback_ctl.midi.output_pending
             && self.midi_out().is_some_and(|output| crate::midi_out::lock(output).is_ready())
+            && drum_ready
         {
             self.playback_ctl.midi.output_pending = false;
             self.refresh_midi_out();
@@ -540,6 +549,7 @@ impl App for Grooph {
             #[cfg(target_arch = "wasm32")]
             if audio_state == PlayerState::Playing
                 && self.playback_ctl.midi.output_applied.is_some()
+                && (self.midi_out_connected() || self.drum_midi_out_connected())
             {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
             }
@@ -624,7 +634,8 @@ impl Grooph {
         }
         let generator = &self.editor.generator;
         PlaybackOptions {
-            count_in: self.tab_playback().count_in,
+            // A device's Start plays at once: no count-in.
+            count_in: self.tab_playback().count_in && !self.playback_ctl.midi.sync_following,
             // On the generator's grid: Practice's rhythm only.
             ghost_notes: (generator.config.ghost_notes && self.document() == Document::Practice)
                 .then_some(generator.config.settings.subdivision),
@@ -1657,20 +1668,46 @@ impl Grooph {
             let _ = input.connect(idx);
         }
 
-        // MIDI out: the saved port is reconnected at the first frame where
-        // ports can be listed (see `Grooph::refresh_midi_out`).
-        let midi_out_pending = state.devices.midi_out.port_id.is_some();
-        let midi_out = if embed.is_some() {
+        // The transport sync's port, the saved one connected as the input's is.
+        let mut sync_input = if embed.is_some() {
             None
         } else {
-            match grooph_midi::MidiOutput::new() {
-                Ok(output) => Some(Arc::new(std::sync::Mutex::new(output))),
+            match grooph_midi::MidiSyncInput::new() {
+                Ok(input) => Some(input),
                 Err(err) => {
-                    warn!("Failed to initialize MIDI out: {:?}", err);
+                    warn!("Failed to initialize MIDI sync input: {:?}", err);
                     None
                 }
             }
         };
+        // A transport event wakes an idle UI, which takes it in its frame.
+        if let Some(input) = sync_input.as_mut() {
+            let ctx = cc.egui_ctx.clone();
+            input.set_event_notifier(Some(Arc::new(move || ctx.request_repaint())));
+        }
+        if let (Some(input), Some(port_id)) =
+            (sync_input.as_mut(), state.devices.sync_port_id.as_ref())
+        {
+            let _ = input.available_ports();
+            if let Some(idx) = input.find_port_index_by_id(port_id) {
+                let _ = input.connect(idx);
+            }
+        }
+
+        // MIDI out: the saved port is reconnected at the first frame where
+        // ports can be listed (see `Grooph::refresh_midi_out`).
+        let midi_out_pending =
+            state.devices.midi_out.port_id.is_some() || state.devices.midi_out.drum_port.is_some();
+        // The drum notes' own port is a second output, with its own connection.
+        let new_output = || match grooph_midi::MidiOutput::new() {
+            Ok(output) => Some(Arc::new(std::sync::Mutex::new(output))),
+            Err(err) => {
+                warn!("Failed to initialize MIDI out: {:?}", err);
+                None
+            }
+        };
+        let (midi_out, drum_output) =
+            if embed.is_some() { (None, None) } else { (new_output(), new_output()) };
 
         let platform = PlatformRuntime::new();
         platform.install_listeners(cc.egui_ctx.clone());
@@ -1722,10 +1759,22 @@ impl Grooph {
                     input: midi_input,
                     available_ports: midi_input_ports,
                     output: midi_out,
+                    drum_output,
+                    drum_output_error: None,
                     output_ports: Vec::new(),
                     output_applied: None,
+                    drum_applied: None,
                     output_pending: midi_out_pending,
                     output_error: None,
+                    sync_input,
+                    sync_ports: Vec::new(),
+                    sync_listed_at: f64::NEG_INFINITY,
+                    sync_lost: false,
+                    sync_following: false,
+                    sync_seek_now: false,
+                    sync_ratio: None,
+                    sync_shown: None,
+                    sync_error: None,
                 },
                 mic: MicState::default(),
                 play_along: PlayAlongState::default(),

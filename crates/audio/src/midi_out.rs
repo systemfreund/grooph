@@ -32,10 +32,12 @@
 //! The audio thread never allocates or blocks here: it writes a preallocated
 //! ring of atomics. A full ring drops the record and counts it.
 
+use crate::sounds::Level;
 use grooph_clock::now_seconds;
+use grooph_measure::{Instrument, Technique};
 use grooph_midi::TimedMidiSink;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
@@ -59,14 +61,90 @@ const KIND_NOTE_ON_ACCENT: u64 = 3;
 /// A playout anchor: the record is followed by one raw record, the playout
 /// time of the sample as `f64` bits.
 const KIND_PLAYOUT: u64 = 4;
+/// A drum hit of each level. Its record's note field is the hit's slot (see
+/// [`drum_slot`]), and the pump sends it as the drum map's note.
+const KIND_DRUM_SOFT: u64 = 5;
+const KIND_DRUM_NORMAL: u64 = 6;
+const KIND_DRUM_STRONG: u64 = 7;
 const KIND_BITS: u32 = 3;
 const NOTE_BITS: u32 = 7;
 const SAMPLE_SHIFT: u32 = KIND_BITS + NOTE_BITS;
+
+/// Drum slots: one per instrument and technique, see [`drum_slot`].
+const DRUM_SLOTS: usize = 1 << NOTE_BITS;
+/// Techniques a slot is numbered by (there are eight, see `Technique`).
+const TECHNIQUES: usize = 8;
+const _: () = assert!(Instrument::COUNT * TECHNIQUES <= DRUM_SLOTS);
+
+/// Gate of a drum note (s): its note-off follows its note-on by this. Drum
+/// sounds are one-shots, so the gate only ends the note for the receiver.
+const DRUM_GATE_S: f64 = 0.03;
+/// Velocity of a normal drum hit; an accent is [`accented_velocity`] of it.
+const DRUM_VELOCITY: u8 = 100;
+/// Velocity of a ghost (soft) drum hit.
+const DRUM_SOFT_VELOCITY: u8 = 50;
 
 /// Record for a note of `sample`: a note-on or note-off of `note`.
 pub(crate) fn note_record(on: bool, note: u8, sample: u64) -> u64 {
     let kind = if on { KIND_NOTE_ON } else { KIND_NOTE_OFF };
     kind | (u64::from(note & 0x7F) << KIND_BITS) | (sample << SAMPLE_SHIFT)
+}
+
+/// The slot of a drum hit: the instrument and technique it plays.
+fn drum_slot(instrument: Instrument, technique: Technique) -> u8 {
+    (instrument as usize * TECHNIQUES + technique as usize) as u8
+}
+
+/// Record for a drum hit of `level` on `instrument` and `technique` at `sample`.
+pub(crate) fn drum_record(
+    level: Level,
+    instrument: Instrument,
+    technique: Technique,
+    sample: u64,
+) -> u64 {
+    let kind = match level {
+        Level::Strong => KIND_DRUM_STRONG,
+        Level::Normal => KIND_DRUM_NORMAL,
+        Level::Soft => KIND_DRUM_SOFT,
+    };
+    kind | (u64::from(drum_slot(instrument, technique)) << KIND_BITS) | (sample << SAMPLE_SHIFT)
+}
+
+/// The notes a kit is sent as: the channel, and for each instrument and
+/// technique the note it is sent on (none: not sent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrumNotes {
+    channel: u8,
+    notes: [Option<u8>; DRUM_SLOTS],
+}
+
+impl DrumNotes {
+    /// The notes for `entries` of a drum map, `(instrument, technique, note)`
+    /// in the map's order on `channel` (0 to 15). A combination is sent on
+    /// the first note listed for it.
+    pub fn new(
+        channel: u8,
+        entries: impl IntoIterator<Item = (Instrument, Technique, u8)>,
+    ) -> Self {
+        let mut notes = [None; DRUM_SLOTS];
+        for (instrument, technique, note) in entries {
+            let slot = &mut notes[usize::from(drum_slot(instrument, technique))];
+            if slot.is_none() {
+                *slot = Some(note & 0x7F);
+            }
+        }
+        Self { channel: channel & 0x0F, notes }
+    }
+
+    /// The note `instrument` played with `technique` is sent on, if any.
+    pub fn note_of(&self, instrument: Instrument, technique: Technique) -> Option<u8> {
+        self.notes[usize::from(drum_slot(instrument, technique))]
+    }
+
+    /// The channel the drum notes are sent on (0 to 15).
+    pub fn channel(&self) -> u8 {
+        self.channel
+    }
 }
 
 /// Record for an accented note-on of `note` at `sample`.
@@ -229,8 +307,35 @@ pub(crate) struct ChordMidiPump {
     anchor: Option<Anchor>,
     /// Notes this pump has sent a note-on for and no note-off yet.
     sounding: [bool; 128],
+    /// The drum notes, when the drum score goes out as MIDI too.
+    drums: Option<DrumNotes>,
+    /// The sink of the drum port, when it is not the chords' (see [`DrumMidi`]).
+    drum_sink: Option<Box<dyn TimedMidiSink>>,
+    /// A new drum setting from the app, taken at the next drain (see
+    /// [`ChordMidi::set_drums`]).
+    drum_update: DrumUpdate,
     /// The records of the drain in progress, kept to reuse the buffer.
     batch: Vec<u64>,
+}
+
+/// Where the kit's hits go: their notes, and the sink of the drum port.
+/// Without one (`own_port` None) they go to the chords' sink, the drum port
+/// being the chords'. A sink that is lost sends nothing, and leaves the
+/// other one alone.
+pub struct DrumMidi {
+    pub notes: DrumNotes,
+    pub own_port: Option<Box<dyn TimedMidiSink>>,
+}
+
+/// The sink a drum message goes to: the drum port's, else the chords'.
+fn drum_target<'a>(
+    own: &'a mut Option<Box<dyn TimedMidiSink>>,
+    chords: &'a mut Box<dyn TimedMidiSink>,
+) -> &'a mut dyn TimedMidiSink {
+    match own {
+        Some(sink) => sink.as_mut(),
+        None => chords.as_mut(),
+    }
 }
 
 impl ChordMidiPump {
@@ -250,6 +355,9 @@ impl ChordMidiPump {
             velocity,
             anchor: None,
             sounding: [false; 128],
+            drums: None,
+            drum_sink: None,
+            drum_update: Arc::default(),
             batch: Vec::with_capacity(CAPACITY),
         }
     }
@@ -258,6 +366,7 @@ impl ChordMidiPump {
     /// Records are handled in the order they were written, so each note is
     /// timed by the anchor before it.
     pub(crate) fn drain(&mut self, now: f64) {
+        self.take_drum_update();
         if self.ring.silence.swap(false, Ordering::Relaxed) {
             self.silence(now);
         }
@@ -288,14 +397,17 @@ impl ChordMidiPump {
                     i += 1;
                     self.anchor = Some(Anchor { sample, time: f64::from_bits(time), lead: 0.0 });
                 }
+                KIND_DRUM_SOFT | KIND_DRUM_NORMAL | KIND_DRUM_STRONG => {
+                    // Before the first anchor there is no time yet (see below).
+                    let Some(anchor) = self.anchor else { continue };
+                    let at = Self::time_of(anchor, sample, rate, trim);
+                    self.send_drum(kind, note, at);
+                }
                 _ => {
                     // Notes before the first anchor have no time yet; a source
                     // always writes an anchor first.
                     let Some(anchor) = self.anchor else { continue };
-                    let at = anchor.time
-                        + (sample as f64 - anchor.sample as f64) / rate
-                        + anchor.lead
-                        + trim;
+                    let at = Self::time_of(anchor, sample, rate, trim);
                     let on = kind == KIND_NOTE_ON || kind == KIND_NOTE_ON_ACCENT;
                     let velocity = if kind == KIND_NOTE_ON_ACCENT {
                         accented_velocity(self.velocity)
@@ -312,6 +424,51 @@ impl ChordMidiPump {
                 }
             }
         }
+    }
+
+    /// The app-clock time of `sample` by `anchor`, with the trim.
+    fn time_of(anchor: Anchor, sample: u64, rate: f64, trim: f64) -> f64 {
+        anchor.time + (sample as f64 - anchor.sample as f64) / rate + anchor.lead + trim
+    }
+
+    /// Takes a drum setting the app left for the pump, if it is free to read.
+    /// It is applied at this drain: the chord notes are not touched.
+    fn take_drum_update(&mut self) {
+        let update = {
+            let Ok(mut slot) = self.drum_update.try_lock() else { return };
+            slot.take()
+        };
+        if let Some(drums) = update {
+            self.apply_drums(drums);
+        }
+    }
+
+    /// Makes `drums` the drum setting. The notes still sounding on the drum
+    /// channel of the old setting's port end first.
+    fn apply_drums(&mut self, drums: Option<DrumMidi>) {
+        if let Some(old) = self.drums.take() {
+            drum_target(&mut self.drum_sink, &mut self.sink).all_notes_off(old.channel);
+        }
+        self.drum_sink = None;
+        if let Some(drums) = drums {
+            self.drums = Some(drums.notes);
+            self.drum_sink = drums.own_port;
+        }
+    }
+
+    /// Sends a drum hit of `kind` on the drum slot `slot` at `at`, with its
+    /// note-off a gate later. A slot the drum map does not send is dropped.
+    fn send_drum(&mut self, kind: u64, slot: u8, at: f64) {
+        let Some(drums) = self.drums else { return };
+        let Some(note) = drums.notes[usize::from(slot)] else { return };
+        let velocity = match kind {
+            KIND_DRUM_STRONG => accented_velocity(DRUM_VELOCITY),
+            KIND_DRUM_SOFT => DRUM_SOFT_VELOCITY,
+            _ => DRUM_VELOCITY,
+        };
+        let sink = drum_target(&mut self.drum_sink, &mut self.sink);
+        sink.send_at(at, &[0x90 | drums.channel, note, velocity]);
+        sink.send_at(at + DRUM_GATE_S, &[0x80 | drums.channel, note, 0]);
     }
 
     /// The anchor to time by after `sample` is read at `now`: the current one,
@@ -340,6 +497,9 @@ impl ChordMidiPump {
             }
         }
         self.sink.all_notes_off(self.channel);
+        if let Some(drums) = self.drums {
+            drum_target(&mut self.drum_sink, &mut self.sink).all_notes_off(drums.channel);
+        }
     }
 }
 
@@ -351,18 +511,25 @@ impl Drop for ChordMidiPump {
 
 /// How the pump runs: on a thread of its own, or called by the app's frame.
 enum Driver {
-    Frame(ChordMidiPump),
+    /// Boxed: the pump is much larger than the thread's handles.
+    Frame(Box<ChordMidiPump>),
     #[cfg_attr(target_arch = "wasm32", allow(dead_code, reason = "no threads on the web"))]
-    Thread {
-        stop: Arc<AtomicBool>,
-        thread: Option<JoinHandle<()>>,
-    },
+    Thread { stop: Arc<AtomicBool>, thread: Option<JoinHandle<()>> },
 }
 
 /// A pump for one sink, with its driver. Dropping it silences the sink.
 pub(crate) struct ChordMidi {
     ring: Arc<MidiRing>,
     driver: Driver,
+    /// The pump's drum setting (see [`ChordMidi::set_drums`]).
+    drum_update: DrumUpdate,
+}
+
+/// A drum setting for the pump: `Some(setting)` once set, taken by the pump.
+type DrumUpdate = Arc<Mutex<Option<Option<DrumMidi>>>>;
+
+fn lock_update(update: &DrumUpdate) -> MutexGuard<'_, Option<Option<DrumMidi>>> {
+    update.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl ChordMidi {
@@ -373,11 +540,20 @@ impl ChordMidi {
         sink: Box<dyn TimedMidiSink>,
         channel: u8,
         velocity: u8,
+        drums: Option<DrumMidi>,
         threaded: bool,
     ) -> Self {
-        let pump = ChordMidiPump::new(Arc::clone(&ring), sink, channel, velocity);
-        let driver = if threaded { spawn(pump) } else { Driver::Frame(pump) };
-        Self { ring, driver }
+        let mut pump = ChordMidiPump::new(Arc::clone(&ring), sink, channel, velocity);
+        pump.apply_drums(drums);
+        let drum_update = Arc::clone(&pump.drum_update);
+        let driver = if threaded { spawn(pump) } else { Driver::Frame(Box::new(pump)) };
+        Self { ring, driver, drum_update }
+    }
+
+    /// Sets the drum setting (None: no drum MIDI) at the pump's next drain.
+    /// The chord notes are not restarted.
+    pub(crate) fn set_drums(&self, drums: Option<DrumMidi>) {
+        *lock_update(&self.drum_update) = Some(drums);
     }
 
     /// Ask the pump to silence the notes it sounds, at its next drain.
@@ -414,7 +590,7 @@ fn spawn(mut pump: ChordMidiPump) -> Driver {
 
 #[cfg(target_arch = "wasm32")]
 fn spawn(pump: ChordMidiPump) -> Driver {
-    Driver::Frame(pump)
+    Driver::Frame(Box::new(pump))
 }
 
 impl Drop for ChordMidi {
@@ -465,6 +641,11 @@ mod tests {
         assert_eq!(decode(accent_note_record(60, 7)), (KIND_NOTE_ON_ACCENT, 60, 7));
         assert_eq!(decode(playout_record(9)), (KIND_PLAYOUT, 0, 9));
         assert_ne!(KIND_NOTE_ON_ACCENT, KIND_PLAYOUT);
+        let hit = |level| drum_record(level, Instrument::Snare, Technique::Rimshot, 5);
+        let slot = u64::from(drum_slot(Instrument::Snare, Technique::Rimshot));
+        assert_eq!(decode(hit(Level::Soft)), (KIND_DRUM_SOFT, slot as u8, 5));
+        assert_eq!(decode(hit(Level::Normal)), (KIND_DRUM_NORMAL, slot as u8, 5));
+        assert_eq!(decode(hit(Level::Strong)), (KIND_DRUM_STRONG, slot as u8, 5));
     }
 
     #[test]
@@ -600,7 +781,7 @@ mod tests {
             chord_pad: true,
             ..Default::default()
         });
-        audio.set_chord_midi(Some(Box::new(Fake(Arc::clone(&log)))), 0, 100);
+        audio.set_chord_midi(Some(Box::new(Fake(Arc::clone(&log)))), 0, 100, None);
         audio.update(&PlayerState::Playing, BPM, &score, 0.0);
         let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
         audio.pump_chord_midi(0.0);
@@ -760,7 +941,7 @@ mod tests {
                 ..Default::default()
             });
             audio.set_playback_options(options.clone());
-            audio.set_chord_midi(Some(Box::new(Fake(Arc::clone(&log)))), 0, 100);
+            audio.set_chord_midi(Some(Box::new(Fake(Arc::clone(&log)))), 0, 100, None);
             audio.update(&PlayerState::Playing, BPM, &score, 0.0);
             let mut source =
                 MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
@@ -1170,5 +1351,468 @@ mod tests {
         let pcm: Vec<i16> =
             samples.iter().map(|s| (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16).collect();
         std::fs::write(path, crate::wav::encode_pcm16(RATE, 1, &pcm)).unwrap();
+    }
+
+    /// The drum map the drum tests send with: channel 10, a kick, a snare,
+    /// its rimshot, the closed and open hi-hats and the ride.
+    fn kit_notes() -> DrumNotes {
+        use Instrument::*;
+        use Technique::*;
+        DrumNotes::new(
+            9,
+            [
+                (Kick, Normal, 36),
+                (Snare, Normal, 38),
+                (Snare, Rimshot, 40),
+                (HiHat, Closed, 42),
+                (HiHat, Open, 46),
+                (Ride, Normal, 51),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_combination_is_sent_on_the_first_note_of_the_map_for_it() {
+        use Instrument::*;
+        use Technique::*;
+        // 22 is listed before 42 in the map's order only if it comes first.
+        let drums = DrumNotes::new(
+            15,
+            [(HiHat, Closed, 42), (HiHat, Closed, 22), (Kick, Normal, 36), (Kick, Normal, 35)],
+        );
+        assert_eq!(drums.channel(), 15);
+        assert_eq!(drums.note_of(HiHat, Closed), Some(42));
+        assert_eq!(drums.note_of(Kick, Normal), Some(36));
+        assert_eq!(drums.note_of(Snare, Normal), None);
+        assert_eq!(DrumNotes::new(16, []).channel(), 0);
+    }
+
+    #[test]
+    fn every_instrument_and_technique_has_its_own_slot() {
+        let mut seen = std::collections::HashSet::new();
+        for instrument in Instrument::ALL {
+            for technique in [
+                Technique::Normal,
+                Technique::Open,
+                Technique::HalfOpen,
+                Technique::Closed,
+                Technique::CrossStick,
+                Technique::Rimshot,
+                Technique::Bell,
+                Technique::Choke,
+            ] {
+                assert!(seen.insert(drum_slot(instrument, technique)));
+            }
+        }
+        assert!(seen.iter().all(|&slot| usize::from(slot) < DRUM_SLOTS));
+    }
+
+    /// The drum note-ons and note-offs of a log (channel 10 is 9 on the wire):
+    /// (time, note-on?, note, velocity).
+    fn drum_events(sent: &[Sent]) -> Vec<(f64, bool, u8, u8)> {
+        sent.iter()
+            .filter_map(|s| match s {
+                Sent::At(t, bytes) if bytes[0] & 0x0F == 9 && bytes[0] & 0xF0 == 0x90 => {
+                    Some((*t, true, bytes[1], bytes[2]))
+                }
+                Sent::At(t, bytes) if bytes[0] & 0x0F == 9 && bytes[0] & 0xF0 == 0x80 => {
+                    Some((*t, false, bytes[1], bytes[2]))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_drum_hit_is_sent_at_its_time_with_a_velocity_by_level_and_a_short_gate() {
+        let ring = Arc::new(MidiRing::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 0, 100);
+        pump.drums = Some(kit_notes());
+        ring.set_rate(1000);
+        ring.push(anchor_record(0));
+        ring.push(drum_record(Level::Strong, Instrument::Kick, Technique::Normal, 100));
+        ring.push(drum_record(Level::Normal, Instrument::Snare, Technique::Normal, 200));
+        ring.push(drum_record(Level::Soft, Instrument::Snare, Technique::Normal, 300));
+        // A slot the map does not send is dropped.
+        ring.push(drum_record(Level::Normal, Instrument::Crash, Technique::Normal, 400));
+        pump.drain(10.0);
+        let sent = log.lock().unwrap();
+        let ev = drum_events(&sent);
+        assert_eq!(
+            ev,
+            [
+                (10.1 + L, true, 36, accented_velocity(DRUM_VELOCITY)),
+                (10.1 + L + DRUM_GATE_S, false, 36, 0),
+                (10.2 + L, true, 38, DRUM_VELOCITY),
+                (10.2 + L + DRUM_GATE_S, false, 38, 0),
+                (10.3 + L, true, 38, DRUM_SOFT_VELOCITY),
+                (10.3 + L + DRUM_GATE_S, false, 38, 0),
+            ]
+            .map(|(t, on, n, v)| (t, on, n, v)),
+        );
+        // Chord notes are untouched by drum hits.
+        assert!(sent.iter().all(|s| match s {
+            Sent::At(_, bytes) => bytes[0] & 0x0F == 9,
+            Sent::AllOff(c) => *c == 9,
+        }));
+    }
+
+    #[test]
+    fn without_drum_notes_no_drum_hit_is_sent() {
+        let ring = Arc::new(MidiRing::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 0, 100);
+        ring.set_rate(1000);
+        ring.push(anchor_record(0));
+        ring.push(drum_record(Level::Normal, Instrument::Kick, Technique::Normal, 100));
+        pump.drain(10.0);
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn silencing_also_ends_the_drum_channel() {
+        let ring = Arc::new(MidiRing::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pump = ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(log.clone())), 0, 100);
+        pump.drums = Some(kit_notes());
+        ring.silence.store(true, Ordering::Relaxed);
+        pump.drain(1.0);
+        assert_eq!(*log.lock().unwrap(), [Sent::AllOff(0), Sent::AllOff(9)]);
+    }
+
+    /// Plays `notation` as the score, with `options`, for `seconds`, the drum
+    /// notes `drums` (none: no drum MIDI). Returns the MIDI log.
+    fn kit_run(
+        notation: &str,
+        options: PlaybackOptions,
+        seconds: f64,
+        drums: Option<DrumNotes>,
+    ) -> Vec<Sent> {
+        kit_run_at(notation, options, seconds, drums, None)
+    }
+
+    /// [`kit_run`] with the external sync tempo `ratio` (see `Audio::set_sync_tempo`).
+    fn kit_run_at(
+        notation: &str,
+        options: PlaybackOptions,
+        seconds: f64,
+        drums: Option<DrumNotes>,
+        ratio: Option<f64>,
+    ) -> Vec<Sent> {
+        let score = grooph_measure::notation::parse_score(notation).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut audio = Audio::new(BPM).unwrap();
+        audio.skip_output = true;
+        audio.set_audio_settings(AudioSettings { metronome_muted: true, ..Default::default() });
+        audio.set_playback_options(options);
+        let drums = drums.map(|notes| DrumMidi { notes, own_port: None });
+        audio.set_chord_midi(Some(Box::new(Fake(Arc::clone(&log)))), 0, 100, drums);
+        audio.set_sync_tempo(ratio);
+        audio.update(&PlayerState::Playing, BPM, &score, 0.0);
+        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
+        let total = (seconds * f64::from(RATE)) as usize;
+        for n in 0..total {
+            let now = n as f64 / f64::from(RATE);
+            source.next();
+            if n % 1024 == 0 {
+                audio.pump_chord_midi(now);
+            }
+        }
+        audio.pump_chord_midi(total as f64 / f64::from(RATE));
+        std::mem::take(&mut *log.lock().unwrap())
+    }
+
+    #[test]
+    fn kit_hits_go_out_when_the_click_plays_them_with_their_level_at_100_bpm() {
+        // One bar of 4/4 at 100 bpm (a beat is 0.6 s): a strong kick, a normal
+        // snare, a ghost snare and a normal snare.
+        let sent =
+            kit_run("4/4 >K:q S:q (S):q S:q", PlaybackOptions::default(), 2.3, Some(kit_notes()));
+        let accent = accented_velocity(DRUM_VELOCITY);
+        let ev = drum_events(&sent);
+        let ons: Vec<(f64, u8, u8)> =
+            ev.iter().filter(|e| e.1).map(|&(t, _, n, v)| (t, n, v)).collect();
+        assert_eq!(
+            ons.iter().map(|&(_, n, v)| (n, v)).collect::<Vec<_>>(),
+            [(36, accent), (38, DRUM_VELOCITY), (38, DRUM_SOFT_VELOCITY), (38, DRUM_VELOCITY)]
+        );
+        for (got, want) in ons.iter().zip([0.0, 0.6, 1.2, 1.8]) {
+            assert!((got.0 - (want + L)).abs() < 0.002, "{got:?} vs {want}");
+        }
+        // Each note ends a gate after it begins.
+        for (on, off) in ev.iter().filter(|e| e.1).zip(ev.iter().filter(|e| !e.1)) {
+            assert!((off.0 - on.0 - DRUM_GATE_S).abs() < 1e-9);
+            assert_eq!(off.2, on.2);
+        }
+    }
+
+    #[test]
+    fn kit_hits_under_a_sync_tempo_stay_on_the_grid_of_the_steered_cursor() {
+        // The clock sets the tempo: at a ratio of 1.25 to 100 bpm a beat is
+        // 0.48 s, not 0.6 s, and the hits fall on that grid (the drum notes
+        // are timed by their sample, which the steered cursor decides).
+        let sent = kit_run_at(
+            "4/4 >K:q S:q (S):q S:q",
+            PlaybackOptions::default(),
+            2.0,
+            Some(kit_notes()),
+            Some(1.25),
+        );
+        let ons: Vec<f64> = drum_events(&sent).iter().filter(|e| e.1).map(|e| e.0).collect();
+        assert!(ons.len() >= 4, "{ons:?}");
+        for (got, want) in ons.iter().zip([0.0, 0.48, 0.96, 1.44]) {
+            assert!((got - (want + L)).abs() < 0.002, "{got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn a_kit_score_without_drum_notes_sends_no_drum_hits() {
+        let sent = kit_run("4/4 >K:q S:q K:q S:q", PlaybackOptions::default(), 2.0, None);
+        assert!(drum_events(&sent).is_empty());
+    }
+
+    #[test]
+    fn a_rhythm_without_kit_heads_sends_no_drum_hits() {
+        // Rhythm heads play the click's rhythm voice, not a drum of the kit.
+        let sent = kit_run("4/4 q q q q", PlaybackOptions::default(), 2.5, Some(kit_notes()));
+        assert!(drum_events(&sent).is_empty());
+    }
+
+    #[test]
+    fn a_looped_range_repeats_its_hits_at_the_range_s_times() {
+        use grooph_measure::BarRange;
+        // Bar 1 is a kick on every beat, bar 2 a kick on beat 4 only. Playing
+        // bar 2 alone, the kick sounds on beat 4 of each pass: 1.8 s, then
+        // every 2.4 s (bar 1 is never played).
+        let options = PlaybackOptions { range: BarRange::new(2, 2), ..Default::default() };
+        let sent =
+            kit_run("4/4 K:q K:q K:q K:q | r:q r:q r:q K:q", options, 8.0, Some(kit_notes()));
+        let times: Vec<f64> = drum_events(&sent).iter().filter(|e| e.1).map(|e| e.0).collect();
+        let want = [1.8, 4.2, 6.6];
+        assert_eq!(times.len(), want.len(), "{times:?}");
+        for (got, want) in times.iter().zip(want) {
+            assert!((got - (want + L)).abs() < 0.002, "{got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn swung_eighths_are_sent_as_they_sound() {
+        use grooph_measure::swing::{Swing, SwingUnit};
+        // Eighths at 100 bpm: the offbeat of each beat sounds at 75 % of the
+        // beat, 0.45 s, not 0.3 s.
+        let options = PlaybackOptions {
+            swing: Swing { unit: SwingUnit::Eighths, percent: 75 },
+            ..Default::default()
+        };
+        let sent =
+            kit_run("4/4 Hc:e Hc:e Hc:e Hc:e Hc:e Hc:e Hc:e Hc:e", options, 2.4, Some(kit_notes()));
+        let times: Vec<f64> =
+            drum_events(&sent).iter().filter(|e| e.1 && e.2 == 42).map(|e| e.0).collect();
+        let want = [0.0, 0.45, 0.6, 1.05, 1.2, 1.65, 1.8, 2.25];
+        assert_eq!(times.len(), want.len(), "{times:?}");
+        for (got, want) in times.iter().zip(want) {
+            assert!((got - (want + L)).abs() < 0.002, "{got} vs {want}");
+        }
+    }
+
+    /// A port that is gone: it sends nothing.
+    struct Lost;
+
+    impl TimedMidiSink for Lost {
+        fn send_at(&mut self, _at_seconds: f64, _bytes: &[u8]) {}
+        fn all_notes_off(&mut self, _channel: u8) {}
+    }
+
+    /// The channel of each message of a log (a turn-off's channel for
+    /// `AllOff`), in order.
+    fn channels(sent: &[Sent]) -> Vec<u8> {
+        sent.iter()
+            .map(|s| match s {
+                Sent::At(_, bytes) => bytes[0] & 0x0F,
+                Sent::AllOff(channel) => *channel,
+            })
+            .collect()
+    }
+
+    /// A pump for chords on channel 0 and the kit's drum notes on channel 9,
+    /// with the drum port `drum_sink` (None: the chords' port), and a ring
+    /// with a chord note and a kick at sample 100.
+    fn routed_pump(
+        drum_sink: Option<Box<dyn TimedMidiSink>>,
+        chords: &Arc<Mutex<Vec<Sent>>>,
+    ) -> (Arc<MidiRing>, ChordMidiPump) {
+        let ring = Arc::new(MidiRing::new());
+        let mut pump =
+            ChordMidiPump::new(Arc::clone(&ring), Box::new(Fake(chords.clone())), 0, 100);
+        pump.drums = Some(kit_notes());
+        pump.drum_sink = drum_sink;
+        ring.set_rate(1000);
+        ring.push(anchor_record(0));
+        ring.push(note_record(true, 60, 100));
+        ring.push(drum_record(Level::Normal, Instrument::Kick, Technique::Normal, 200));
+        (ring, pump)
+    }
+
+    #[test]
+    fn a_drum_hit_goes_to_the_drum_port_on_its_channel_and_a_chord_to_the_chord_port() {
+        let chords = Arc::new(Mutex::new(Vec::new()));
+        let drums = Arc::new(Mutex::new(Vec::new()));
+        let (_ring, mut pump) = routed_pump(Some(Box::new(Fake(drums.clone()))), &chords);
+        pump.drain(10.0);
+        let chord_log = chords.lock().unwrap();
+        let drum_log = drums.lock().unwrap();
+        assert_eq!(chord_log.len(), 1, "{chord_log:?}");
+        assert!(matches!(&chord_log[0], Sent::At(_, b) if b[..2] == [0x90, 60]));
+        assert_eq!(channels(&chord_log), [0]);
+        // A note-on and its note-off, on the drum channel only.
+        assert_eq!(drum_log.len(), 2, "{drum_log:?}");
+        assert!(matches!(&drum_log[0], Sent::At(_, b) if b[..2] == [0x99, 36]));
+        assert!(matches!(&drum_log[1], Sent::At(_, b) if b[..2] == [0x89, 36]));
+        assert_eq!(channels(&drum_log), [9, 9]);
+    }
+
+    #[test]
+    fn without_a_drum_port_the_drum_hits_share_the_chords_connection() {
+        let chords = Arc::new(Mutex::new(Vec::new()));
+        let (_ring, mut pump) = routed_pump(None, &chords);
+        pump.drain(10.0);
+        let log = chords.lock().unwrap();
+        assert_eq!(channels(&log), [0, 9, 9], "{log:?}");
+    }
+
+    #[test]
+    fn silencing_ends_each_channel_on_its_own_port() {
+        let chords = Arc::new(Mutex::new(Vec::new()));
+        let drums = Arc::new(Mutex::new(Vec::new()));
+        let (ring, mut pump) = routed_pump(Some(Box::new(Fake(drums.clone()))), &chords);
+        pump.drain(10.0);
+        ring.silence.store(true, Ordering::Relaxed);
+        pump.drain(11.0);
+        let chord_log = chords.lock().unwrap();
+        let drum_log = drums.lock().unwrap();
+        assert!(chord_log.contains(&Sent::AllOff(0)), "{chord_log:?}");
+        assert!(!chord_log.contains(&Sent::AllOff(9)), "{chord_log:?}");
+        assert!(drum_log.contains(&Sent::AllOff(9)), "{drum_log:?}");
+        assert!(!drum_log.contains(&Sent::AllOff(0)), "{drum_log:?}");
+    }
+
+    #[test]
+    fn a_lost_drum_port_leaves_the_chords_playing_and_their_turn_off_sent() {
+        let chords = Arc::new(Mutex::new(Vec::new()));
+        let (ring, mut pump) = routed_pump(Some(Box::new(Lost)), &chords);
+        pump.drain(10.0);
+        ring.silence.store(true, Ordering::Relaxed);
+        pump.drain(11.0);
+        let log = chords.lock().unwrap();
+        assert!(log.iter().any(|s| matches!(s, Sent::At(_, b) if b[..2] == [0x90, 60])));
+        assert!(log.contains(&Sent::At(11.0, vec![0x80, 60, 0])), "{log:?}");
+        assert!(log.iter().all(|s| channels(std::slice::from_ref(s))[0] == 0), "{log:?}");
+    }
+
+    #[test]
+    fn a_kit_on_its_own_port_and_chords_through_one_audio_timing() {
+        // The chords of Am and a kick on each beat, with the drums on their
+        // own port: the chords stay on channel 0 of the chord port, the kit
+        // on channel 9 of the drum port, timed by the same playout clock.
+        let score = grooph_measure::notation::parse_score("4/4 K:q K:q K:q K:q").unwrap();
+        let chords = Arc::new(Mutex::new(Vec::new()));
+        let drums = Arc::new(Mutex::new(Vec::new()));
+        let mut audio = Audio::new(BPM).unwrap();
+        audio.skip_output = true;
+        audio.set_audio_settings(AudioSettings { metronome_muted: true, ..Default::default() });
+        audio.set_playback_options(PlaybackOptions {
+            played: Played::Score,
+            chords: Some(ChordProgression::parse("Am").unwrap()),
+            ..Default::default()
+        });
+        let own = DrumMidi { notes: kit_notes(), own_port: Some(Box::new(Fake(drums.clone()))) };
+        audio.set_chord_midi(Some(Box::new(Fake(chords.clone()))), 0, 100, Some(own));
+        audio.update(&PlayerState::Playing, BPM, &score, 0.0);
+        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
+        for n in 0..(3.0 * f64::from(RATE)) as usize {
+            source.next();
+            if n % 1024 == 0 {
+                audio.pump_chord_midi(n as f64 / f64::from(RATE));
+            }
+        }
+        audio.pump_chord_midi(3.0);
+        let chord_log = chords.lock().unwrap();
+        let drum_log = drums.lock().unwrap();
+        assert!(!drum_log.is_empty() && !chord_log.is_empty());
+        assert!(channels(&chord_log).iter().all(|&c| c == 0), "{chord_log:?}");
+        assert!(channels(&drum_log).iter().all(|&c| c == 9), "{drum_log:?}");
+        // A kick on each beat: 0, 0.6, 1.2, 1.8 and 2.4 s.
+        assert_eq!(drum_events(&drum_log).iter().filter(|e| e.1).count(), 5);
+    }
+
+    #[test]
+    fn switching_the_drums_leaves_the_chord_notes_and_ends_the_old_drum_channel() {
+        // A chord starts, the drums switch from port A to port B, the chord
+        // ends after. The chords are sent through the switch unchanged.
+        let ring = Arc::new(MidiRing::new());
+        ring.set_rate(1000);
+        let chords = Arc::new(Mutex::new(Vec::new()));
+        let drums_a = Arc::new(Mutex::new(Vec::new()));
+        let drums_b = Arc::new(Mutex::new(Vec::new()));
+        let own = |log: &Arc<Mutex<Vec<Sent>>>| DrumMidi {
+            notes: kit_notes(),
+            own_port: Some(Box::new(Fake(log.clone()))),
+        };
+        let mut chord_midi = ChordMidi::new(
+            Arc::clone(&ring),
+            Box::new(Fake(chords.clone())),
+            0,
+            100,
+            Some(own(&drums_a)),
+            false,
+        );
+        ring.push(anchor_record(0));
+        ring.push(note_record(true, 60, 100));
+        ring.push(drum_record(Level::Normal, Instrument::Kick, Technique::Normal, 100));
+        chord_midi.drain(10.0);
+        chord_midi.set_drums(Some(own(&drums_b)));
+        ring.push(note_record(false, 60, 2000));
+        ring.push(drum_record(Level::Normal, Instrument::Snare, Technique::Normal, 2100));
+        chord_midi.drain(12.0);
+        let chord_log = chords.lock().unwrap();
+        let (a, b) = (drums_a.lock().unwrap(), drums_b.lock().unwrap());
+        // The chord's note-on, then its note-off after the switch: no turn-off
+        // of the chord channel in between.
+        assert_eq!(channels(&chord_log), [0, 0], "{chord_log:?}");
+        assert!(matches!(&chord_log[1], Sent::At(_, b) if b[..2] == [0x80, 60]));
+        // Port A: the kick, then its channel turned off when the setting changed.
+        assert!(a.contains(&Sent::AllOff(9)), "{a:?}");
+        assert_eq!(drum_events(&a).iter().filter(|e| e.1).count(), 1, "{a:?}");
+        // Port B: the snare only.
+        assert_eq!(drum_events(&b).len(), 2, "{b:?}");
+        assert!(drum_events(&b).iter().all(|e| e.2 == 38), "{b:?}");
+    }
+
+    #[test]
+    fn switching_the_drums_off_sends_no_more_drum_hits() {
+        let ring = Arc::new(MidiRing::new());
+        ring.set_rate(1000);
+        let chords = Arc::new(Mutex::new(Vec::new()));
+        let mut chord_midi = ChordMidi::new(
+            Arc::clone(&ring),
+            Box::new(Fake(chords.clone())),
+            0,
+            100,
+            Some(DrumMidi { notes: kit_notes(), own_port: None }),
+            false,
+        );
+        chord_midi.set_drums(None);
+        ring.push(anchor_record(0));
+        ring.push(drum_record(Level::Normal, Instrument::Kick, Technique::Normal, 100));
+        chord_midi.drain(10.0);
+        assert!(drum_events(&chords.lock().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn drum_midi_needs_chord_midi_to_be_switched_on() {
+        let mut audio = Audio::new(BPM).unwrap();
+        audio.set_drum_midi(Some(DrumMidi { notes: kit_notes(), own_port: None }));
+        assert!(!audio.shared_state.lock().unwrap().drum_midi_on);
     }
 }

@@ -49,6 +49,7 @@ pub(crate) const SIDES: [(bool, &str); 2] = [(true, "Above"), (false, "Below")];
 pub(crate) enum Picker {
     /// The MIDI output the chords go to (More > MIDI out).
     MidiOutput,
+    SyncFrom,
     /// How the chords sound: held, or strummed (More > Chord style).
     ChordStyle,
     /// A songbook's song to play on the metronome (More > Songs).
@@ -521,6 +522,7 @@ impl Grooph {
                 Picker::Library => "Library",
                 Picker::Songs => "Songs",
                 Picker::MidiOutput => "MIDI out",
+                Picker::SyncFrom => "Sync from",
                 Picker::ChordStyle => "Chord style",
                 Picker::Mixer => "Mixer",
                 Picker::Settings => "Settings",
@@ -590,6 +592,7 @@ impl Grooph {
                 }
                 Picker::Songs => self.songs_panel(ui),
                 Picker::MidiOutput => self.midi_out_choices(ui),
+                Picker::SyncFrom => self.sync_choices(ui),
                 Picker::ChordStyle => self.chord_style_choices(ui),
                 Picker::Settings => {
                     self.settings_panel(ui);
@@ -766,17 +769,33 @@ impl Grooph {
 
     /// Big tempo display with steppers, a slider and tap tempo: the page's
     /// tempo, or with `bar` the tempo from that bar of the score tab's
-    /// score on, which a bar with a change can remove.
+    /// score on, which a bar with a change can remove. Under the MIDI sync
+    /// the tempo is the device's: shown with its marker, and the controls
+    /// are read-only.
     fn bpm_editor(&mut self, ui: &mut Ui, bar: Option<MeasureIdx>) {
-        let shown = match bar {
+        let shown = self.sync_tempo();
+        let stored = match bar {
             Some(idx) => self.editor.docs.score.score.tempo_at(idx),
             None => self.page_bpm(self.document()),
         };
-        let mut bpm = shown;
+        let bpm = shown.map_or(stored, |shown| shown.bpm);
         ui.vertical_centered(|ui| {
             ui.label(RichText::new(bpm.to_string()).size(56.0).strong());
+            if let Some(shown) = shown {
+                ui.weak(if shown.lost { "Lost" } else { "Sync" });
+                ui.weak("Tempo from MIDI sync");
+            }
         });
+        let edited = ui.add_enabled_ui(shown.is_none(), |ui| self.bpm_controls(ui, bpm)).inner;
+        if edited != bpm {
+            self.set_tempo(edited);
+        }
+        ui.add_enabled_ui(shown.is_none(), |ui| self.remove_tempo_button(ui, bar));
+    }
 
+    /// The steppers, slider and tap of [`Self::bpm_editor`]: the tempo they
+    /// leave, from `bpm`.
+    fn bpm_controls(&mut self, ui: &mut Ui, mut bpm: u32) -> u32 {
         let steps: [i32; 4] = [-5, -1, 1, 5];
         let spacing = ui.spacing().item_spacing.x;
         let width = (ui.available_width() - spacing * 3.0) / 4.0;
@@ -805,10 +824,12 @@ impl Grooph {
         {
             bpm = tapped;
         }
+        bpm
+    }
 
-        if bpm != shown {
-            self.pick_tempo(bpm);
-        }
+    /// *Remove tempo change* under the picker of `bar`, on a bar with a
+    /// change: removes it and closes the picker.
+    fn remove_tempo_button(&mut self, ui: &mut Ui, bar: Option<MeasureIdx>) {
         if let Some(idx) = bar
             && self.editor.docs.score.score.tempo_change(idx).is_some()
         {
@@ -1186,10 +1207,16 @@ impl Grooph {
     fn tempo_ramp_choices(&mut self, ui: &mut Ui) {
         let start = self.page_bpm(self.document());
         let endless = self.endless_runs();
+        let locked = self.tempo_locked();
         let ramp = &mut self.playback_ctl.settings.get_mut(self.editor.document).tempo_ramp;
         // Scrolls on a short screen (a phone held sideways), so Done stays
         // in reach.
         egui::ScrollArea::vertical().max_height(dialog_scroll_height(ui)).show(ui, |ui| {
+            if locked {
+                // The sync sets the tempo, so the ramp is read-only too.
+                ui.weak("Tempo from MIDI sync");
+                ui.disable();
+            }
             ui.weak(format!("The tempo steps from {start} BPM towards a target while playing."));
             ui.add_space(8.0);
             let onoff = [(false, "Off".to_owned()), (true, "On".to_owned())];

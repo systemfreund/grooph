@@ -240,14 +240,41 @@ pub(crate) struct MidiState {
     pub(crate) output: Option<crate::midi_out::SharedOutput>,
     /// The output's ports as last listed.
     pub(crate) output_ports: Vec<grooph_midi::MidiOutPort>,
-    /// The channel (0 to 15) and velocity of the sink the audio has, `None`
+    /// The chord sink the audio has: its channel and velocity as sent, `None`
     /// while it has none. Reset when the audio is made anew.
     pub(crate) output_applied: Option<(u8, u8)>,
+    /// The drum setting the audio has (see [`crate::midi_out::DrumKey`]).
+    pub(crate) drum_applied: Option<crate::midi_out::DrumKey>,
+    /// The output the drum notes go to, when they have a port of their own
+    /// (see `MidiOutSettings::drum_port`). `None` where there is no output.
+    pub(crate) drum_output: Option<crate::midi_out::SharedOutput>,
+    /// Why the last drum port connect failed, shown in the picker.
+    pub(crate) drum_output_error: Option<String>,
     /// The saved port is to be connected once ports can be listed (on the web,
     /// after access is granted).
     pub(crate) output_pending: bool,
     /// Why the last connect failed, shown in the picker.
     pub(crate) output_error: Option<String>,
+    /// The port the transport sync is received from (see `crate::transport_sync`),
+    /// `None` where there is no MIDI at all.
+    pub(crate) sync_input: Option<grooph_midi::MidiSyncInput>,
+    /// The sync ports as last listed: id and name.
+    pub(crate) sync_ports: Vec<(String, String)>,
+    /// When the sync ports were last listed, on the app clock.
+    pub(crate) sync_listed_at: f64,
+    /// The saved sync port is not there: the transport goes on at its last tempo.
+    pub(crate) sync_lost: bool,
+    /// Started by the device's transport, and not stopped since: the device
+    /// sets the playback (no count-in, the clock steers the cursor).
+    pub(crate) sync_following: bool,
+    /// A Continue came: the cursor moves to the device's position at the next frame.
+    pub(crate) sync_seek_now: bool,
+    /// The tempo ratio the audio runs at under the sync, if it is set.
+    pub(crate) sync_ratio: Option<f64>,
+    /// The tempo shown under the sync, and when it last changed (app clock).
+    pub(crate) sync_shown: Option<(f64, u32)>,
+    /// Why the last sync connect failed, shown in the picker.
+    pub(crate) sync_error: Option<String>,
 }
 
 /// Microphone hit input. Open only while it is needed: in use, the

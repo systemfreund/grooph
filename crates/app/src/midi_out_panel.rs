@@ -1,5 +1,6 @@
 //! The MIDI out picker (More > MIDI out): the port the chords are sent to,
-//! their channel, velocity and latency, and the chord pad switch.
+//! their channel, velocity and latency, the chord pad switch, and the drum
+//! score's switch and channel.
 
 use eframe::egui::{self, Ui};
 use log::warn;
@@ -35,12 +36,16 @@ impl Grooph {
             ui.label("MIDI out is not available here.");
             return false;
         };
-        // The browser asks for MIDI access on a user action only.
+        // The browser asks for MIDI access on a user action only; the drum
+        // notes' port is a second output, which needs the same access.
         if !lock(&output).is_ready() {
             ui.label("Allow the browser to use MIDI, then pick a port.");
             ui.add_space(4.0);
             if wide_button(ui, "Allow MIDI", 17.0, ROW_HEIGHT).clicked() {
                 lock(&output).request_access();
+                if let Some(drum) = self.drum_midi_out() {
+                    lock(drum).request_access();
+                }
                 self.playback_ctl.midi.output_pending = true;
             }
             if let Some(err) = lock(&output).access_error() {
@@ -119,6 +124,73 @@ impl Grooph {
         ui.weak("A correction for the synth's delay: the notes are sent this much ahead.");
         ui.add_space(8.0);
         switch_row(ui, "Chord pad", &mut settings.chord_pad);
+        switch_row(ui, "Drum score", &mut settings.drum_score);
+        if settings.drum_score {
+            ui.add(egui::Slider::new(&mut settings.drum_channel, 1..=16).text("Drum channel"));
+            ui.weak("The drum score's hits as notes, at the drum map's notes of the MIDI input.");
+            ui.add_space(8.0);
+            self.drum_port_choices(ui);
+        }
         close
+    }
+
+    /// The drum notes' port: the chords' port ("Same as chords", one
+    /// connection) or one of the ports, which gets a connection of its own.
+    fn drum_port_choices(&mut self, ui: &mut Ui) {
+        let Some(drum) = self.drum_midi_out().cloned() else { return };
+        ui.label("Drum port");
+        ui.weak("Where the drum notes go. Losing this port does not stop the chords.");
+        let ports = self.playback_ctl.midi.output_ports.clone();
+        let saved = self.playback_ctl.devices.midi_out.drum_port.clone();
+        // The row of the port the drum notes go to, if it is listed and
+        // connected. `NO_ROW` highlights none: a saved port that is gone.
+        const NO_ROW: usize = usize::MAX;
+        let current = match &saved {
+            None => None,
+            Some(_) if self.drum_midi_out_connected() => {
+                Some(ports.iter().position(|p| Some(&p.name) == saved.as_ref()).unwrap_or(NO_ROW))
+            }
+            Some(_) => Some(NO_ROW),
+        };
+        let mut picked: Option<Option<usize>> = None;
+        if let Some(p) = choice_grid(ui, &[(None, "Same as chords".to_owned())], current, 1) {
+            picked = Some(p);
+        }
+        for (i, port) in ports.iter().enumerate() {
+            let row = [(Some(i), port.name.clone())];
+            if let Some(p) = choice_grid(ui, &row, current, 1) {
+                picked = Some(p);
+            }
+        }
+        match picked {
+            Some(None) => {
+                lock(&drum).disconnect();
+                self.playback_ctl.devices.midi_out.drum_port = None;
+                self.playback_ctl.midi.drum_output_error = None;
+            }
+            Some(Some(idx)) => {
+                let (id, name) = (ports[idx].id.clone(), ports[idx].name.clone());
+                let mut drum = lock(&drum);
+                // Its own listing, which the connect looks the port up in.
+                let _ = drum.available_ports();
+                match drum.connect(&id) {
+                    Ok(()) => {
+                        self.playback_ctl.devices.midi_out.drum_port = Some(name);
+                        self.playback_ctl.midi.drum_output_error = None;
+                    }
+                    Err(err) => {
+                        warn!("Failed to connect the drum MIDI port: {err}");
+                        self.playback_ctl.devices.midi_out.drum_port = None;
+                        self.playback_ctl.midi.drum_output_error = Some(format!(
+                            "Could not connect the drum port to {name}. Is it still plugged in?"
+                        ));
+                    }
+                }
+            }
+            None => {}
+        }
+        if let Some(err) = self.playback_ctl.midi.drum_output_error.clone() {
+            ui.colored_label(ui.visuals().error_fg_color, err);
+        }
     }
 }

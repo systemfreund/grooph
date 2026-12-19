@@ -379,6 +379,9 @@ impl Grooph {
     /// One BPM faster (`delta` 1) or slower (-1), within the tempo range:
     /// the metronome's tempo.
     pub(crate) fn step_bpm(&mut self, delta: i64) {
+        if self.tempo_locked() {
+            return;
+        }
         let metronome = self.playback_ctl.settings.metronome.bpm;
         let bpm = (i64::from(metronome) + delta).clamp(MIN_BPM.into(), MAX_BPM.into());
         self.set_page_bpm(Document::Metronome, bpm as u32);

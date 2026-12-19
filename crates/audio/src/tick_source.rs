@@ -75,6 +75,11 @@ impl TickSource {
         self.cursor = (self.cursor - ticks).max(0.0);
     }
 
+    /// Moves the cursor to `tick`; the caller keeps it inside the loop.
+    pub(crate) fn seek(&mut self, tick: f64) {
+        self.cursor = tick.max(0.0);
+    }
+
     /// Start playback from the top of the loop (`timing`'s
     /// [`loop_start_tick`](ScoreTiming::loop_start_tick)), optionally after
     /// a count-in.

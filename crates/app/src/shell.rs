@@ -806,7 +806,8 @@ impl Grooph {
             ),
             (Picker::Complexity, "Level", CardValue::Text(level)),
             (Picker::Bars, "Bars", CardValue::Text(bars_label(&self.editor.generator))),
-            self.bpm_cell(),
+            // While a tempo ramp runs: the tempo being played.
+            self.tempo_cell(),
         ];
 
         self.card(ui, &cells);
@@ -816,7 +817,7 @@ impl Grooph {
     /// tempo, in the same card as Practice.
     fn score_card(&mut self, ui: &mut Ui) {
         let cells =
-            [(Picker::Library, "Score", CardValue::Text(self.score_title())), self.bpm_cell()];
+            [(Picker::Library, "Score", CardValue::Text(self.score_title())), self.tempo_cell()];
         self.card(ui, &cells);
     }
 
@@ -826,23 +827,18 @@ impl Grooph {
         self.card(ui, &cells);
     }
 
+    /// The tempo cell of the cards and the transport: it opens the BPM picker.
+    fn tempo_cell(&self) -> (Picker, &'static str, CardValue) {
+        let (label, value) = self.tempo_text();
+        (Picker::Bpm, label, CardValue::Text(value))
+    }
+
     /// The metronome's meter and tempo, each opening its picker.
     fn metronome_cells(&self) -> [(Picker, &'static str, CardValue); 2] {
         [
             (Picker::MetronomeMeter, "Meter", CardValue::Meter(self.metronome_meter())),
-            self.bpm_cell(),
+            self.tempo_cell(),
         ]
-    }
-
-    /// The page's tempo (the score's start tempo in the score tab); while
-    /// playing, the tempo of the bar being played, ramp included, wherever
-    /// it differs from it ("BPM now"). A tap edits the page's tempo.
-    fn bpm_cell(&self) -> (Picker, &'static str, CardValue) {
-        let page = self.page_bpm(self.document());
-        match self.played_bar_bpm().filter(|&bpm| bpm != page) {
-            Some(bpm) => (Picker::Bpm, "BPM now", CardValue::Text(bpm.to_string())),
-            None => (Picker::Bpm, "BPM", CardValue::Text(page.to_string())),
-        }
     }
 
     /// Card of labelled values on top; a tap opens the value's picker.
@@ -1377,7 +1373,12 @@ impl Grooph {
             };
             let id = Id::unique("metronome_step").with(delta);
             let fill = ui.visuals().extreme_bg_color;
-            let color = ui.visuals().strong_text_color();
+            // Read-only under the sync: the tempo is the device's.
+            let color = if self.tempo_locked() {
+                ui.visuals().weak_text_color()
+            } else {
+                ui.visuals().strong_text_color()
+            };
             if round_button_at(ui, rect, id, fill, color, paint).on_hover_text(hint).clicked() {
                 step = delta;
             }
@@ -1670,6 +1671,11 @@ impl Grooph {
             // The ports listed are the ones there are now, as for MIDI input.
             self.refresh_midi_out();
             self.ui.dialogs.picker = Some(Picker::MidiOutput);
+        }
+        if value_row(ui, "⏱   Sync from", &self.sync_label()).clicked() {
+            // The ports listed are the ones there are now, as for MIDI input.
+            self.sync_refresh(grooph_clock::now_seconds());
+            self.ui.dialogs.picker = Some(Picker::SyncFrom);
         }
         if value_row(ui, "🎸   Chord style", &self.chord_style_label()).clicked() {
             self.ui.dialogs.picker = Some(Picker::ChordStyle);
