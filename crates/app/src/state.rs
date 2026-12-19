@@ -270,6 +270,8 @@ pub(crate) struct MidiState {
     pub(crate) sync_settle_until: Option<f64>,
     /// The tempo ratio the audio runs at under the sync, if it is set.
     pub(crate) sync_ratio: Option<f64>,
+    /// The tempo shown under the sync, and when it last changed (app clock).
+    pub(crate) sync_shown: Option<(f64, u32)>,
     /// Why the last sync connect failed, shown in the picker.
     pub(crate) sync_error: Option<String>,
 }

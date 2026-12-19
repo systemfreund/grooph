@@ -15,6 +15,7 @@ use log::warn;
 use crate::Grooph;
 use crate::TransportState;
 use crate::playback_clock;
+use crate::score_change::ScoreChange;
 
 /// Share of a beat's error closed per beat: small, so the clock's jitter and
 /// the block lag of the published cursor do not wobble the tempo.
@@ -31,6 +32,36 @@ pub(crate) const SETTLE_LIMIT_S: f64 = 5.0;
 const RATIO_RANGE: (f64, f64) = (0.25, 4.0);
 /// The ports are listed again this often (s).
 const LIST_EVERY_S: f64 = 1.0;
+/// The tempo shown under the sync changes at most this often (s): the
+/// clock's jitter would otherwise flicker the digits every pulse.
+pub(crate) const SHOW_EVERY_S: f64 = 0.25;
+
+/// The tempo the sync plays: the played tempo at the ratio the audio runs at,
+/// rounded as BPM is shown.
+pub(crate) fn synced_bpm(played: u32, ratio: f64) -> u32 {
+    (f64::from(played) * ratio).round() as u32
+}
+
+/// The shown sync tempo after a frame at `now`: `value` once `SHOW_EVERY_S`
+/// have passed since it last changed, else the shown one (with its time).
+pub(crate) fn shown_sync_bpm(
+    shown: Option<(f64, u32)>,
+    now: f64,
+    value: u32,
+) -> Option<(f64, u32)> {
+    match shown {
+        Some((at, bpm)) if bpm == value || now - at < SHOW_EVERY_S => Some((at, bpm)),
+        _ => Some((now, value)),
+    }
+}
+
+/// The tempo the sync shows, and whether the device's port is lost (the
+/// audio then goes on at the last tempo).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SyncShown {
+    pub(crate) bpm: u32,
+    pub(crate) lost: bool,
+}
 
 /// Ticks per quarter note of the score's grid.
 pub(crate) fn ticks_per_quarter() -> f64 {
@@ -282,10 +313,62 @@ impl Grooph {
         }
     }
 
-    /// Once a frame, before the playback reads its state: the device's
-    /// transport starts, continues and stops the score, and while it runs its
-    /// clock steers the cursor and sets the tempo of the audio.
+    /// Once a frame, before the playback reads its state: steers the playback
+    /// (see [`Self::sync_steer`]) and shows the tempo it sets.
     pub(crate) fn sync_frame(&mut self, now: f64) {
+        self.sync_steer(now);
+        self.sync_show(now);
+    }
+
+    /// The tempo the sync sets, while it does: the tempo every display shows
+    /// and the tempo controls are read-only under.
+    pub(crate) fn sync_tempo(&self) -> Option<SyncShown> {
+        let midi = &self.playback_ctl.midi;
+        midi.sync_shown.map(|(_, bpm)| SyncShown { bpm, lost: midi.sync_lost })
+    }
+
+    /// Whether the sync sets the tempo, so the tempo controls cannot change it.
+    pub(crate) fn tempo_locked(&self) -> bool {
+        self.sync_tempo().is_some()
+    }
+
+    /// Shows the tempo the audio plays under the sync: the played tempo at the
+    /// ratio the audio runs at, changed a few times a second at most.
+    fn sync_show(&mut self, now: f64) {
+        let midi = &self.playback_ctl.midi;
+        let ratio = midi.sync_ratio.filter(|_| midi.sync_following);
+        let shown = ratio.and_then(|ratio| {
+            let value = synced_bpm(self.played_bpm(), ratio);
+            shown_sync_bpm(self.playback_ctl.midi.sync_shown, now, value)
+        });
+        self.playback_ctl.midi.sync_shown = shown;
+    }
+
+    /// Sets the page's tempo, unless the sync sets it.
+    pub(crate) fn set_tempo(&mut self, bpm: u32) {
+        if self.tempo_locked() || bpm == self.tab_playback().bpm {
+            return;
+        }
+        self.tab_playback_mut().bpm = bpm;
+        self.score_changed(ScoreChange::Tempo);
+    }
+
+    /// The tempo as the cards and the transport show it, with its label: the
+    /// sync's tempo with a marker while the sync sets it, else the ramp's tempo
+    /// while a ramp runs, else the setting.
+    pub(crate) fn tempo_text(&self) -> (&'static str, String) {
+        if let Some(shown) = self.sync_tempo() {
+            let marker = if shown.lost { "Lost" } else { "Sync" };
+            return ("BPM", format!("{} {marker}", shown.bpm));
+        }
+        match self.playback_ctl.playback.ramp_bpm {
+            Some(bpm) => ("BPM now", bpm.to_string()),
+            None => ("BPM", self.tab_playback().bpm.to_string()),
+        }
+    }
+
+    /// Lists the ports and steers the playback; see [`Self::sync_frame`].
+    fn sync_steer(&mut self, now: f64) {
         if self.playback_ctl.midi.sync_input.is_none() {
             return;
         }
@@ -749,5 +832,87 @@ mod tests {
         fn a_late_stream_start_at_90_ms_snaps_onto_the_clock_once() {
             check(0.090);
         }
+    }
+
+    #[test]
+    fn the_synced_tempo_is_the_played_tempo_at_the_ratio_rounded_as_bpm_is() {
+        assert_eq!(synced_bpm(120, 1.25), 150);
+        assert_eq!(synced_bpm(100, 1.004), 100);
+        assert_eq!(synced_bpm(101, 0.5), 51);
+    }
+
+    #[test]
+    fn the_shown_tempo_changes_at_most_every_quarter_second() {
+        let first = shown_sync_bpm(None, 10.0, 120);
+        assert_eq!(first, Some((10.0, 120)));
+        // A flicker within the quarter second is not shown.
+        assert_eq!(shown_sync_bpm(first, 10.1, 121), Some((10.0, 120)));
+        assert_eq!(shown_sync_bpm(first, 10.1, 120), Some((10.0, 120)));
+        // After it, the new value is.
+        assert_eq!(shown_sync_bpm(first, 10.25, 121), Some((10.25, 121)));
+    }
+
+    fn app_at(bpm: u32) -> Grooph {
+        let ctx = eframe::egui::Context::default();
+        let cc = crate::test_support::creation_context(ctx.clone());
+        let mut app = Grooph::new(&cc);
+        app.tab_playback_mut().bpm = bpm;
+        app
+    }
+
+    /// The clock drives the tempo at `ratio`, as `sync_frame` leaves it.
+    fn drive(app: &mut Grooph, ratio: f64, lost: bool) {
+        app.playback_ctl.midi.sync_following = true;
+        app.playback_ctl.midi.sync_ratio = Some(ratio);
+        app.playback_ctl.midi.sync_lost = lost;
+        app.sync_show(0.0);
+    }
+
+    #[test]
+    fn without_sync_the_stored_tempo_is_shown_and_the_controls_change_it() {
+        let mut app = app_at(120);
+        app.sync_show(0.0);
+        assert_eq!(app.tempo_text(), ("BPM", "120".to_owned()));
+        assert!(!app.tempo_locked());
+        app.set_tempo(130);
+        assert_eq!(app.tab_playback().bpm, 130);
+        // The metronome's transport steps its own setting (the tab's, here).
+        app.step_bpm(1);
+        assert_eq!(app.playback_ctl.settings.metronome.bpm, 131);
+    }
+
+    #[test]
+    fn while_the_clock_drives_the_clock_tempo_is_shown_and_the_controls_are_read_only() {
+        let mut app = app_at(120);
+        drive(&mut app, 1.25, false);
+        assert_eq!(app.tempo_text(), ("BPM", "150 Sync".to_owned()));
+        assert!(app.tempo_locked());
+        // Neither the picker nor the transport changes the stored tempo.
+        app.set_tempo(90);
+        assert_eq!(app.tab_playback().bpm, 120);
+        let stored = app.playback_ctl.settings.metronome.bpm;
+        app.step_bpm(1);
+        assert_eq!(app.playback_ctl.settings.metronome.bpm, stored);
+    }
+
+    #[test]
+    fn after_the_port_is_lost_the_last_tempo_is_shown_as_lost_and_stays_read_only() {
+        let mut app = app_at(120);
+        drive(&mut app, 1.25, true);
+        assert_eq!(app.tempo_text(), ("BPM", "150 Lost".to_owned()));
+        assert!(app.tempo_locked());
+        app.set_tempo(90);
+        assert_eq!(app.tab_playback().bpm, 120);
+    }
+
+    #[test]
+    fn when_the_sync_ends_the_stored_tempo_is_shown_again() {
+        let mut app = app_at(120);
+        drive(&mut app, 1.25, false);
+        app.playback_ctl.midi.sync_following = false;
+        app.playback_ctl.midi.sync_ratio = None;
+        app.sync_show(1.0);
+        assert_eq!(app.tempo_text(), ("BPM", "120".to_owned()));
+        assert!(!app.tempo_locked());
     }
 }
