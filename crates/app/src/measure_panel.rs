@@ -6,7 +6,7 @@ use crate::documents::{Document, Documents};
 use crate::guide::{Guide, anchor_intensity};
 use crate::metronome_view::{MetronomeState, MetronomeVoice};
 use crate::play_along::PlayAlongState;
-use crate::playback_clock::{advance_tick, next_count_in};
+use crate::playback_clock::{SyncTempo, advance_tick, next_count_in};
 use crate::state::PlaybackState;
 use crate::tokens;
 use crate::{Mode, TransportState};
@@ -453,8 +453,13 @@ impl Grooph {
         let next_loop = self.next_loop(&timing);
         let now = ui.input(|i| i.time);
         let latency_s = self.playback_ctl.devices.latency_s();
-        // Under a device's transport sync the cursor runs at the device's tempo.
-        let sync_ratio = self.playback_ctl.midi.sync_ratio.unwrap_or(1.0);
+        // Under a device's transport sync the cursor runs at the device's tempo:
+        // every bar at the page's tempo times the ratio (see `SyncTempo`).
+        let sync = self
+            .playback_ctl
+            .midi
+            .sync_ratio
+            .map(|ratio| SyncTempo { page_bpm: self.played_bpm(), ratio });
         let audio = self.playback_ctl.audio.as_ref();
         let playback = &mut self.playback_ctl.playback;
         // The output is still waking up: the cursor waits at the start for
@@ -474,26 +479,20 @@ impl Grooph {
         playback.count_in = next_count_in(playback.count_in, now, audio_pos, latency_s, &timing);
         let counting_in = playback.counting_in();
         let before = playback.smooth_tick;
-        let tick = advance_tick(
-            before,
-            dt * sync_ratio,
-            audio_pos,
-            latency_s,
-            counting_in,
-            &timing,
-            next_loop,
-        );
+        let tick =
+            advance_tick(before, dt, audio_pos, latency_s, counting_in, &timing, next_loop, sync);
         playback.smooth_tick = tick;
         // Its own clock: taking over `tick` after the count-in would jump
         // back, as `tick` starts the score from the downbeat.
         playback.heard_tick = advance_tick(
             playback.heard_tick,
-            dt * sync_ratio,
+            dt,
             audio_pos,
             latency_s,
             false,
             &timing,
             next_loop,
+            sync,
         );
         let waited = std::mem::take(&mut playback.waited_for_output);
         if !counting_in && self.cross_barline(before, tick, &timing) {

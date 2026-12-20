@@ -1330,14 +1330,34 @@ impl MetronomeSource {
             return seek.tick;
         };
         let timing = &self.local_params.plan.timing;
-        let tps = timing.ticks_per_sec_in_measure(timing.measure_at_global_tick(seek.tick))
-            * self.tempo_scale();
+        // The rate of the seek's own bar: under the sync that bar's (see
+        // `sync_bar_scale`), not the cursor's bar's as `tempo_scale` gives.
+        let bar = timing.measure_at_global_tick(seek.tick);
+        let scale = match self.sync_tempo.get() {
+            Some(ratio) => {
+                sync_bar_scale(self.local_params.plan.bpm, timing.bpm_in_measure(bar), ratio)
+            }
+            None => self.tempo_scale(),
+        };
+        let tps = timing.ticks_per_sec_in_measure(bar) * scale;
         let tick = seek.tick + (playout - at) * tps;
         // Past the loop's end it wraps to the loop's start, as the cursor does.
         let loop_start = TickSource::loop_start(timing);
         let loop_end = loop_start + timing.total_loop_ticks() as f64;
         if tick >= loop_end { tick - timing.total_loop_ticks() as f64 } else { tick }
     }
+}
+
+/// The factor a bar's written tempo (`written_bpm`) is scaled by while the
+/// external tempo `ratio` (the device's tempo over the page's `page_bpm`) is
+/// set: every bar plays at the page's tempo times the ratio, so the written
+/// tempos of a score are paused under the sync, as the ramp is. The audio and
+/// the playback cursor both use this rule.
+pub fn sync_bar_scale(page_bpm: u32, written_bpm: u32, ratio: f64) -> f64 {
+    if page_bpm == 0 || written_bpm == 0 {
+        return ratio;
+    }
+    ratio * f64::from(page_bpm) / f64::from(written_bpm)
 }
 
 impl MetronomeSource {
@@ -1457,13 +1477,17 @@ impl MetronomeSource {
         Some(BarState { bar, muted, loop_len: self.tick_source.loop_len() })
     }
 
-    /// Ratio of the tempo the cursor runs at to the score tempo. The external
-    /// tempo, while set, is the whole answer: the ramp is paused under it.
+    /// Ratio of the tempo the cursor runs at to the score's timing (which
+    /// carries each bar's written tempo). The external tempo, while set, is
+    /// the whole answer: the ramp and the written tempos are paused under it,
+    /// so every bar runs at the page's tempo times the external ratio.
     fn tempo_scale(&self) -> f64 {
-        if let Some(ratio) = self.sync_tempo.get() {
-            return ratio;
-        }
         let params = &self.local_params.plan;
+        if let Some(ratio) = self.sync_tempo.get() {
+            let bar = params.timing.measure_at_global_tick(self.tick_source.cursor());
+            let written = params.timing.bpm_in_measure(bar);
+            return sync_bar_scale(params.bpm, written, ratio);
+        }
         if !params.ramp.enabled || params.bpm == 0 || self.tick_source.in_count_in() {
             return 1.0;
         }
@@ -2775,6 +2799,34 @@ mod sync_tests {
         assert!(climbing > 1.2 * steady, "{climbing} vs {steady}");
     }
 
+    /// Four bars of 4/4 clicks, the first at 120 bpm (the page's tempo) and
+    /// then every bar from the third at 60 bpm.
+    fn two_tempos() -> Score {
+        let mut score = four_bars();
+        assert!(score.set_tempo_change(2, Some(60)));
+        score
+    }
+
+    #[test]
+    fn under_the_external_tempo_a_tempo_change_in_the_score_does_not_change_the_tempo() {
+        // The clock sets the tempo: at the page's 120 bpm (ratio 1.0) the cursor
+        // runs at 120 bpm through the tempo change too, not at the written 60.
+        let samples = 281 * 1024; // about six seconds: into the third bar
+        let mut audio = Audio::new(120).unwrap();
+        audio.skip_output = true;
+        audio.set_playback_options(clicks());
+        audio.set_sync_tempo(Some(1.0));
+        audio.update(&PlayerState::Playing, 120, &two_tempos(), 0.0);
+        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
+        for _ in 0..samples {
+            source.next().unwrap();
+        }
+        source.next().unwrap();
+        let cursor = audio.playback_position().unwrap().0;
+        let want = samples as f64 / f64::from(RATE) * 2.0 * ticks_per_quarter();
+        assert!((cursor - want).abs() < 0.001 * want, "{cursor} vs {want}");
+    }
+
     #[test]
     fn a_seek_moves_the_cursor_to_its_tick() {
         let score = four_bars();
@@ -2824,6 +2876,34 @@ mod sync_tests {
         let want = target + (applied_at - base) * 2.0 * ticks_per_quarter();
         let timed = audio.playback_timed().unwrap();
         assert!(!timed.seek_pending);
+        assert!((timed.tick - want).abs() < 1e-6, "{} vs {want}", timed.tick);
+    }
+
+    #[test]
+    fn under_the_sync_a_seek_into_a_bar_lands_at_that_bars_tempo() {
+        // The cursor starts in the 120 bpm bar; the seek goes into the third
+        // bar, written at 60 bpm. Under the sync at ratio 1.0 that bar runs at
+        // the page's 120, so the landing moves at 120 bpm, not at the cursor's
+        // bar's scale applied to the written 60.
+        let score = two_tempos();
+        let mut audio = Audio::new(120).unwrap();
+        audio.skip_output = true;
+        audio.set_playback_options(clicks());
+        audio.set_sync_tempo(Some(1.0));
+        audio.update(&PlayerState::Playing, 120, &score, 0.0);
+        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
+        let base = 10.0;
+        source.buffer_playout(base);
+        source.next().unwrap();
+        let target = 8.0 * ticks_per_quarter();
+        audio.seek_at(target, base);
+        audio.update(&PlayerState::Playing, 120, &score, 1.0);
+        for _ in 0..1024 {
+            source.next().unwrap();
+        }
+        let applied_at = base + 1024.0 / f64::from(RATE);
+        let want = target + (applied_at - base) * 2.0 * ticks_per_quarter();
+        let timed = audio.playback_timed().unwrap();
         assert!((timed.tick - want).abs() < 1e-6, "{} vs {want}", timed.tick);
     }
 
