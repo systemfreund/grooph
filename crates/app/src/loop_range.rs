@@ -18,7 +18,7 @@ use eframe::egui;
 use eframe::egui::{Color32, Painter, Pos2, Rect, Sense, Stroke, Vec2, pos2};
 use grooph_layout::staff_layout::{MarkClear, PlacedMeasure, StaffLayout};
 use grooph_measure::tempo::ScoreTiming;
-use grooph_measure::{BarRange, MeasureIdx};
+use grooph_measure::{BarRange, MeasureIdx, Score};
 
 /// The range playback still goes by after the document's changed.
 #[derive(Default)]
@@ -170,19 +170,16 @@ pub(crate) fn flag_after(range: BarRange, idx: MeasureIdx) -> bool {
 
 /// Whether a flag of `range` stands on the barline before bar `idx` (at
 /// its top left corner, where its section mark is).
-#[allow(dead_code, reason = "#403: the section mark keeps clear of it, drawn next")]
 pub(crate) fn flag_before(range: BarRange, idx: MeasureIdx) -> bool {
-    let _ = (range, idx);
-    unimplemented!("#403: the first flag on a bar's starting barline")
+    range.first() == idx
 }
 
 /// The room the section mark of bar `idx` keeps free at its barlines, clear
 /// of the flags of `range` standing on them ([`flag_before`], [`flag_after`]),
 /// as the bar menu's chip keeps clear of the flag on its right.
-#[allow(dead_code, reason = "#403: the section mark keeps clear of it, drawn next")]
 pub(crate) fn mark_clear(range: BarRange, idx: MeasureIdx) -> MarkClear {
-    let _ = (range, idx);
-    unimplemented!("#403: the room a section mark keeps from the loop's flags")
+    let room = |flag: bool| if flag { FLAG_GRAB / 2.0 + 6.0 } else { 0.0 };
+    MarkClear { left: room(flag_before(range, idx)), right: room(flag_after(range, idx)) }
 }
 /// The drawn flag's width and height (points).
 const FLAG_WIDTH: f32 = 22.0;
@@ -314,6 +311,23 @@ impl Grooph {
         }
         let range = self.loop_range()?;
         Some(self.ui.staff.loop_drag.map_or(range, |d| d.applied(range)))
+    }
+
+    /// The bars of `score` whose section mark keeps room free from a flag
+    /// of the loop range shown on one of its barlines ([`mark_clear`]),
+    /// with the drag applied so it follows a dragged flag.
+    pub(crate) fn marks_clear_of_flags(&self, score: &Score) -> Vec<(MeasureIdx, MarkClear)> {
+        let Some(range) = self.shown_loop() else {
+            return Vec::new();
+        };
+        let near = [range.first().checked_sub(1), Some(range.first()), Some(range.last())];
+        let mut bars: Vec<MeasureIdx> = near.into_iter().flatten().collect();
+        bars.dedup();
+        bars.into_iter()
+            .filter(|&idx| score.section_mark(idx).is_some())
+            .map(|idx| (idx, mark_clear(range, idx)))
+            .filter(|(_, clear)| *clear != MarkClear::default())
+            .collect()
     }
 
     /// The flags on `staff` (laid out from the document's score, maybe with

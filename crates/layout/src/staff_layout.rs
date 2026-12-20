@@ -283,9 +283,82 @@ impl PlacedSectionMark {
     /// 0`, else `row_right`. Shrunk, then cut, by the rule it was placed
     /// with; `None` where not even "…" fits between the two.
     pub fn clear_of(&self, clear: MarkClear) -> Option<PlacedSectionMark> {
-        let _ = clear;
-        unimplemented!("#403: fit a section mark between the loop's flags")
+        let left = self.bar_left + SECTION_INSET_EM * self.em + clear.left;
+        let limit = match clear.right > 0.0 {
+            true => self.bar_right - clear.right,
+            false => self.row_right,
+        };
+        let (text, text_size, rect) =
+            fit_section_mark(&self.full_text, left, self.rect.top(), limit, self.em)?;
+        Some(PlacedSectionMark { text, text_size, rect, ..self.clone() })
     }
+
+    fn translate(&mut self, d: Vec2) {
+        self.rect = self.rect.translate(d);
+        self.bar_left += d.x;
+        self.bar_right += d.x;
+        self.row_right += d.x;
+    }
+}
+
+/// `text` as a section mark whose box starts at `left`, its top at `top`,
+/// and ends at `limit` at the most: at full size where it fits, else
+/// shrunk to fit, down to [`MIN_SECTION_SCALE`]; then cut, its start and
+/// "…". `None` where not even "…" fits. The text, its size and the box.
+fn fit_section_mark(
+    text: &str,
+    left: f32,
+    top: f32,
+    limit: f32,
+    em: f32,
+) -> Option<(String, f32, Rect)> {
+    let full = SECTION_TEXT_EM * em;
+    let smallest = full * MIN_SECTION_SCALE;
+    let pad = SECTION_PAD_EM * em;
+    let room = limit - left - 2.0 * pad;
+    let chars = text.chars().count();
+    let width = |chars: usize, size: f32| chars as f32 * SECTION_CHAR_EM * size;
+    let (text, size) = if width(chars, full) <= room {
+        (text.to_owned(), full)
+    } else if width(chars, smallest) <= room {
+        (text.to_owned(), room / width(chars, 1.0))
+    } else {
+        // As many characters as fit with the "…".
+        let fit = (room / width(1, smallest)).floor();
+        if fit < 1.0 {
+            return None;
+        }
+        let start: String = text.chars().take(fit as usize - 1).collect();
+        (format!("{start}…"), smallest)
+    };
+    let box_width = width(text.chars().count(), size) + 2.0 * pad;
+    let rect = Rect::from_min_size(pos2(left, top), vec2(box_width, SECTION_BOX_EM * em));
+    Some((text, size, rect))
+}
+
+/// The mark of section `text` over the bar from `bar_left` to `bar_right`,
+/// its box at the top of the band from `band_top`, within the row's end
+/// `row_right`.
+fn place_section_mark(
+    measure_idx: MeasureIdx,
+    text: &str,
+    band_top: f32,
+    (bar_left, bar_right, row_right): (f32, f32, f32),
+    em: f32,
+) -> Option<PlacedSectionMark> {
+    let left = bar_left + SECTION_INSET_EM * em;
+    let (shown, text_size, rect) = fit_section_mark(text, left, band_top, row_right, em)?;
+    Some(PlacedSectionMark {
+        measure_idx,
+        full_text: text.to_owned(),
+        text: shown,
+        rect,
+        text_size,
+        bar_left,
+        bar_right,
+        row_right,
+        em,
+    })
 }
 
 /// The height of the band above a row with a section mark, in em.
@@ -360,10 +433,13 @@ impl StaffLayout {
                     show_clef: _,
                     show_time_signature: _,
                     tempo_mark,
-                    section_mark: _,
+                    section_mark,
                 } = placed;
                 *rect = rect.translate(d);
                 if let Some(mark) = tempo_mark {
+                    mark.translate(d);
+                }
+                if let Some(mark) = section_mark {
                     mark.translate(d);
                 }
                 ticks.translate(d.x);
@@ -773,9 +849,12 @@ pub fn build_staff_layout(score: &Score, opts: &StaffOpts) -> StaffLayout {
 
     for (i, ((&width, voices), mut texts)) in widths.iter().zip(laid_out).zip(text_rows).enumerate()
     {
-        // A bar with a tempo change gets a band above its row for the mark.
+        // A bar with a tempo change gets a band above its row for the mark,
+        // one with a section mark a band above that for its box.
         let tempo = score.measures()[i].tempo_change();
-        let band = if tempo.is_some() { TEMPO_MARK_EM * em } else { 0.0 };
+        let section = score.section_mark(i);
+        let band = if tempo.is_some() { TEMPO_MARK_EM * em } else { 0.0 }
+            + if section.is_some() { SECTION_MARK_EM * em } else { 0.0 };
         let rect = Rect::from_min_size(pos2(left, y_acc + band), vec2(width, row_height));
         let row_rect = Rect::from_min_max(pos2(left, y_acc), rect.max);
         // From the line at y = 0 to the row's.
@@ -802,6 +881,8 @@ pub fn build_staff_layout(score: &Score, opts: &StaffOpts) -> StaffLayout {
         };
         max_row_width = max_row_width.max(width);
         let tempo_mark = tempo.map(|bpm| place_tempo_mark(i, bpm, rect, em));
+        let bar = (rect.left(), rect.right(), row_rect.right());
+        let section_mark = section.and_then(|text| place_section_mark(i, text, y_acc, bar, em));
         systems.push(SystemLayout {
             y_baseline: rect.center().y + y_offset,
             rect: row_rect,
@@ -817,7 +898,7 @@ pub fn build_staff_layout(score: &Score, opts: &StaffOpts) -> StaffLayout {
                 show_clef: show_clef[i],
                 show_time_signature: show_ts[i],
                 tempo_mark,
-                section_mark: None,
+                section_mark,
             }],
         });
         y_acc += band + row_height + spacing;

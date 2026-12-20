@@ -291,6 +291,7 @@ impl Grooph {
             loop_bars: view.loop_bars.clone(),
             marks,
             faded: silence.faded,
+            mark_clear: self.marks_clear_of_flags(view.shown.score()),
             ..RenderContext::new(view.shown.score(), view.staff, view.render_opts)
         };
         draw_staff(ui, &ctx);
@@ -911,9 +912,15 @@ pub(crate) fn chords_from(
     }
 }
 
+/// The height of the tallest row of `staff`, the bands above it (tempo
+/// change, section mark) included.
+fn tallest_row(staff: &StaffLayout) -> f32 {
+    staff.systems.iter().map(|s| s.rect.height()).fold(0.0, f32::max)
+}
+
 fn fit_to_height(score: &Score, opts: StaffOpts, height: f32) -> (StaffOpts, Rc<StaffLayout>) {
     let staff = crate::staff_cache::staff_layout(score, &opts);
-    let row_height = staff.room.height() * opts.em;
+    let row_height = tallest_row(&staff);
     if row_height > height && height > 0.0 {
         let floor = LEGIBILITY_FLOOR_EM / opts.em;
         let opts = opts.rescaled((height / row_height).max(floor.min(1.0)));
