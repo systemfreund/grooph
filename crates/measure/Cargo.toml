@@ -8,11 +8,9 @@ rust-version.workspace = true
 
 [dependencies]
 either = { workspace = true }
+# Annotations of a newer build are kept as their saved RON (`annotation`).
+ron = { workspace = true }
 serde = { workspace = true }
-
-
-[dev-dependencies]
-ron = "0.12"
 
 [lints]
 workspace = true

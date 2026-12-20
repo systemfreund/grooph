@@ -106,25 +106,36 @@ impl BarRange {
     /// the range's last bar (inserted after it) and a bar appended to the
     /// score lie outside.
     pub fn after_insert(self, idx: MeasureIdx) -> Self {
-        if idx <= self.first {
-            Self { first: self.first + 1, last: self.last + 1 }
-        } else if idx <= self.last {
-            Self { last: self.last + 1, ..self }
-        } else {
-            self
-        }
+        Self { first: bar_after_insert(self.first, idx), last: bar_after_insert(self.last, idx) }
     }
 
     /// The range after the bar `idx` was removed: before the range it moves
     /// forward, inside it shrinks; `None` when its only bar went.
     pub fn after_remove(self, idx: MeasureIdx) -> Option<Self> {
-        if idx < self.first {
-            Some(Self { first: self.first - 1, last: self.last - 1 })
-        } else if idx <= self.last {
-            (self.first < self.last).then(|| Self { last: self.last - 1, ..self })
-        } else {
-            Some(self)
+        if self.first == idx && self.last == idx {
+            return None;
         }
+        // A removed first bar: the next takes its place; a removed last
+        // bar: the one before ends the range.
+        let first = bar_after_remove(self.first, idx).unwrap_or(self.first);
+        let last = bar_after_remove(self.last, idx).unwrap_or_else(|| self.last - 1);
+        Some(Self { first, last })
+    }
+}
+
+/// Where bar `bar` is after a bar was inserted at `idx`: the bars from `idx`
+/// on move back by one.
+pub(crate) fn bar_after_insert(bar: MeasureIdx, idx: MeasureIdx) -> MeasureIdx {
+    if bar >= idx { bar + 1 } else { bar }
+}
+
+/// Where bar `bar` is after bar `idx` was removed: the bars after it move
+/// forward by one; `None` for the removed bar itself.
+pub(crate) fn bar_after_remove(bar: MeasureIdx, idx: MeasureIdx) -> Option<MeasureIdx> {
+    match bar.cmp(&idx) {
+        std::cmp::Ordering::Less => Some(bar),
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Greater => Some(bar - 1),
     }
 }
 
@@ -182,5 +193,54 @@ mod tests {
         assert_eq!(bars(4, 4).after_remove(3), None);
         // All bars: an appended bar stays outside.
         assert_eq!(BarRange::all(4).after_insert(4), BarRange::all(4));
+    }
+
+    #[test]
+    fn a_bar_index_moves_back_after_an_insert_at_or_before_it() {
+        assert_eq!(bar_after_insert(2, 3), 2);
+        assert_eq!(bar_after_insert(3, 3), 4);
+        assert_eq!(bar_after_insert(5, 0), 6);
+    }
+
+    #[test]
+    fn a_bar_index_moves_forward_after_a_remove_before_it_and_the_removed_bar_has_none() {
+        assert_eq!(bar_after_remove(2, 3), Some(2));
+        assert_eq!(bar_after_remove(3, 3), None);
+        assert_eq!(bar_after_remove(5, 0), Some(4));
+    }
+
+    /// `after_insert` as it was written before the shared helper.
+    fn insert_reference(r: BarRange, idx: MeasureIdx) -> BarRange {
+        if idx <= r.first {
+            BarRange { first: r.first + 1, last: r.last + 1 }
+        } else if idx <= r.last {
+            BarRange { last: r.last + 1, ..r }
+        } else {
+            r
+        }
+    }
+
+    /// `after_remove` as it was written before the shared helper.
+    fn remove_reference(r: BarRange, idx: MeasureIdx) -> Option<BarRange> {
+        if idx < r.first {
+            Some(BarRange { first: r.first - 1, last: r.last - 1 })
+        } else if idx <= r.last {
+            (r.first < r.last).then(|| BarRange { last: r.last - 1, ..r })
+        } else {
+            Some(r)
+        }
+    }
+
+    #[test]
+    fn law_bar_range_refactor_unchanged_over_all_small_ranges() {
+        for first in 0..8 {
+            for last in first..8 {
+                let r = BarRange::new(first, last).unwrap();
+                for idx in 0..10 {
+                    assert_eq!(r.after_insert(idx), insert_reference(r, idx), "{r:?} insert {idx}");
+                    assert_eq!(r.after_remove(idx), remove_reference(r, idx), "{r:?} remove {idx}");
+                }
+            }
+        }
     }
 }

@@ -214,6 +214,27 @@ spread across callers.
   backstop for `measures_mut`): bar 1 has no change, and no change equals the change before it. The start
   tempo is not "the change before": the first change may equal it, and `set_start_bpm` never touches a
   change. A duplicated or appended bar has none (`without_tempo_change`); `empty_like` keeps it.
+- Annotations (#401, the first part of #323): `Score::annotations` is a layer of the score
+  (`grooph_measure::annotation`), each `Annotation` an `Address` (where) and a `Payload` (what). Both are enums,
+  so later kinds (a note, a span, a run of bars; a label, hidden rests, a simile) are new variants and what is
+  saved now keeps its form; today there is `Address::Bar` (the start of a bar) with `Payload::Section` (a
+  rehearsal mark: "A", "Verse"). The field is private: the marks are sorted by bar, at most one per bar, each
+  in the score, their text trimmed and not empty (no length limit in the model; that is the editor's), set with
+  `set_section`/`clear_section`. A section's bars are derived, not stored: `section_at(bar)` gives the mark in
+  force from its bar to the bar before the next mark or the end; bars before the first mark are in none.
+  Loading cleans the layer instead of refusing the score: marks past the end and empty ones are dropped, the
+  rest trimmed and sorted, the first of a bar kept. An entry a newer build wrote (a variant this one does not
+  know) is kept as its saved RON (`ron::value::RawValue`, hence `ron` in the measure crate) and written back
+  unchanged; bar edits do not move it. The bar count changes only through `Score::insert`, `remove`,
+  `truncate` and `push`, and they move the marks themselves with `bar_after_insert`/`bar_after_remove`, the
+  index rule `BarRange::after_insert`/`after_remove` share: an insert at `idx` moves the marks from `idx` on
+  back (a duplicate, inserted after its bar, has none: the section runs on over it); a removed bar's mark moves
+  onto the bar that takes its place unless none follows or it has its own mark, and is dropped then (undo
+  brings it back with the score); truncate drops the marks past the end. Tempo changes, unlike marks, live on
+  their `Measure` and move with it. `Score::new` starts without annotations (a generated rhythm, the
+  metronome's bar, a parsed text or link have none; the text notation and links do not carry them yet);
+  `with_staff`/`with_voicing`, edits within a bar (`measures_mut`, clean up, revoicing) and undo snapshots,
+  saving and the library keep them.
 
 ## Rendering pipeline
 
@@ -1261,6 +1282,8 @@ If you add new tools/shortcuts, remember:
   directly into `UiShell` or `PlaybackState`: it goes into its feature's group, or a new group.
 - Editing: `crates/app/src/tool_palette.rs` (grid, applying a tool), `tools.rs` (tool registry, shortcuts),
   `kit_palette.rs` (the kit's instruments).
+- Annotations of a score (section marks): `crates/measure/src/annotation.rs`; the bar edits that move them in
+  `score.rs` (`insert`, `remove`, `truncate`, `push`), the shared index rule in `bar_range.rs`.
 - After a score or timing change: `crates/app/src/score_change.rs`. Call sites make the change, then report its
   kind to `score_changed` (`ScoreChange`: an edit or undo/redo, a replaced score and its `Origin`, Endless adding or
   dropping a bar, the tempo, the played timing, another document). It alone brings the accuracy session, the

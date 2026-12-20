@@ -1,3 +1,4 @@
+pub mod annotation;
 mod bar_range;
 mod beat;
 pub mod chord;
@@ -34,6 +35,7 @@ pub mod voicing;
 
 use BeatKind::Note;
 use BeatKind::Rest;
+pub use annotation::{Address, Annotation, MarkError, Payload, SectionSpan};
 pub use bar_range::BarRange;
 pub use beat::{Beat, BeatKind, NoHand};
 pub use chord::{Chord, ChordError, ChordProgression, ChordQuality};
