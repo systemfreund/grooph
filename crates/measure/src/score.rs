@@ -1,4 +1,4 @@
-use crate::annotation::{Annotation, MarkError, SectionSpan};
+use crate::annotation::{Annotation, Annotations, MarkError, SavedAnnotation, SectionSpan};
 use crate::grid::DEFAULT_GRID;
 use crate::tempo::{DEFAULT_BPM, MAX_BPM, MIN_BPM};
 use crate::{BeatIdx, Instrument, Measure, VoiceBar, VoiceIdx, Voicing};
@@ -27,6 +27,9 @@ pub struct Score {
     pub hidden_rests: HiddenRests,
     /// The tempo of the bars before the first tempo change (#385).
     start_bpm: u32,
+    /// The annotations (#401): see [`Score::annotations`].
+    #[serde(default, skip_serializing_if = "Annotations::is_empty")]
+    annotations: Annotations,
     measures: Vec<Measure>,
 }
 
@@ -91,6 +94,9 @@ struct RawScore {
     /// Missing in a score saved before #385: the default tempo.
     #[serde(default = "default_bpm")]
     start_bpm: u32,
+    /// Missing in a score saved before #401: none.
+    #[serde(default)]
+    annotations: Vec<SavedAnnotation>,
     measures: Vec<Measure>,
 }
 
@@ -135,6 +141,8 @@ impl TryFrom<RawScore> for Score {
             voicing: raw.voicing,
             hidden_rests: raw.hidden_rests,
             start_bpm: raw.start_bpm,
+            // Cleaned, not refused: a score with bad marks still loads.
+            annotations: Annotations::load(raw.annotations, raw.measures.len()),
             measures: raw.measures,
         };
         score.keep_tempo_rule();
@@ -151,6 +159,7 @@ impl Score {
             voicing: Voicing::default(),
             hidden_rests: HiddenRests::None,
             start_bpm: DEFAULT_BPM,
+            annotations: Annotations::default(),
             measures,
         };
         score.keep_tempo_rule();
@@ -300,30 +309,33 @@ impl Score {
     /// The score's annotations this build knows, sorted by bar, at most one
     /// section mark per bar, each inside the score.
     pub fn annotations(&self) -> &[Annotation] {
-        unimplemented!()
+        self.annotations.known()
     }
 
     /// Mark bar `bar` as the start of the section `text` (trimmed), in place
     /// of a mark it has.
-    pub fn set_section(&mut self, _bar: MeasureIdx, _text: &str) -> Result<(), MarkError> {
-        unimplemented!()
+    pub fn set_section(&mut self, bar: MeasureIdx, text: &str) -> Result<(), MarkError> {
+        if bar >= self.len() {
+            return Err(MarkError::NoSuchBar);
+        }
+        self.annotations.set_section(bar, text)
     }
 
     /// Take the section mark off bar `bar`; its text, if it had one.
-    pub fn clear_section(&mut self, _bar: MeasureIdx) -> Option<String> {
-        unimplemented!()
+    pub fn clear_section(&mut self, bar: MeasureIdx) -> Option<String> {
+        self.annotations.clear_section(bar)
     }
 
     /// The section mark on exactly bar `bar`.
-    pub fn section_mark(&self, _bar: MeasureIdx) -> Option<&str> {
-        unimplemented!()
+    pub fn section_mark(&self, bar: MeasureIdx) -> Option<&str> {
+        self.annotations.mark(bar)
     }
 
     /// The section bar `bar` is in: the last mark at or before it, running
     /// to the bar before the next mark or to the end of the score. `None`
     /// before the first mark and past the end.
-    pub fn section_at(&self, _bar: MeasureIdx) -> Option<SectionSpan<'_>> {
-        unimplemented!()
+    pub fn section_at(&self, bar: MeasureIdx) -> Option<SectionSpan<'_>> {
+        self.annotations.section_at(bar, self.len())
     }
 
     /// The measures, taken out of the score: at least one.
@@ -333,6 +345,8 @@ impl Score {
 
     /// Add `measure` at the end.
     pub fn push(&mut self, measure: Measure) {
+        // An insert at the end: no mark is at or after it.
+        self.annotations.after_insert(self.measures.len());
         self.measures.push(measure);
         self.keep_tempo_rule();
     }
@@ -341,6 +355,8 @@ impl Score {
     /// is past the end, like [`Vec::insert`].
     pub fn insert(&mut self, idx: MeasureIdx, measure: Measure) {
         self.measures.insert(idx, measure);
+        // Marks shift by index; a tempo change moves with its measure.
+        self.annotations.after_insert(idx);
         self.keep_tempo_rule();
     }
 
@@ -349,6 +365,9 @@ impl Score {
     pub fn remove(&mut self, idx: MeasureIdx) -> Option<Measure> {
         let removed = (self.measures.len() > 1 && idx < self.measures.len())
             .then(|| self.measures.remove(idx));
+        if removed.is_some() {
+            self.annotations.after_remove(idx, self.measures.len());
+        }
         self.keep_tempo_rule();
         removed
     }
@@ -356,6 +375,7 @@ impl Score {
     /// Keep the first `len` measures, and always the first one.
     pub fn truncate(&mut self, len: usize) {
         self.measures.truncate(len.max(1));
+        self.annotations.truncate(self.measures.len());
         self.keep_tempo_rule();
     }
 
@@ -705,6 +725,7 @@ mod tests {
             voicing: Voicing::default(),
             hidden_rests: HiddenRests::None,
             start_bpm: DEFAULT_BPM,
+            annotations: Annotations::default(),
             measures: Vec::new(),
         };
         assert_eq!(empty.clamp_cursor(Cursor::in_voice(3, 1, 2)), Cursor::start());
@@ -907,6 +928,7 @@ mod tests {
             voicing: Voicing::default(),
             hidden_rests: HiddenRests::None,
             start_bpm: 20 + rng.below(281) as u32,
+            annotations: Annotations::default(),
             measures,
         }
     }
@@ -1255,9 +1277,10 @@ mod tests {
         let mut score = marked(4, &[(0, "A"), (1, "B")]);
         score.remove(1);
         assert_eq!(marks(&score), owned(&[(0, "A"), (1, "B")]));
-        // Bar 0 too.
+        // Bar 0 too, when the bar after it has no mark of its own.
+        let mut score = marked(3, &[(0, "A"), (2, "C")]);
         score.remove(0);
-        assert_eq!(marks(&score), owned(&[(0, "A")]));
+        assert_eq!(marks(&score), owned(&[(0, "A"), (1, "C")]));
     }
 
     #[test]

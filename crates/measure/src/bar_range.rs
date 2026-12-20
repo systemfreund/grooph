@@ -106,40 +106,37 @@ impl BarRange {
     /// the range's last bar (inserted after it) and a bar appended to the
     /// score lie outside.
     pub fn after_insert(self, idx: MeasureIdx) -> Self {
-        if idx <= self.first {
-            Self { first: self.first + 1, last: self.last + 1 }
-        } else if idx <= self.last {
-            Self { last: self.last + 1, ..self }
-        } else {
-            self
-        }
+        Self { first: bar_after_insert(self.first, idx), last: bar_after_insert(self.last, idx) }
     }
 
     /// The range after the bar `idx` was removed: before the range it moves
     /// forward, inside it shrinks; `None` when its only bar went.
     pub fn after_remove(self, idx: MeasureIdx) -> Option<Self> {
-        if idx < self.first {
-            Some(Self { first: self.first - 1, last: self.last - 1 })
-        } else if idx <= self.last {
-            (self.first < self.last).then(|| Self { last: self.last - 1, ..self })
-        } else {
-            Some(self)
+        if self.first == idx && self.last == idx {
+            return None;
         }
+        // A removed first bar: the next takes its place; a removed last
+        // bar: the one before ends the range.
+        let first = bar_after_remove(self.first, idx).unwrap_or(self.first);
+        let last = bar_after_remove(self.last, idx).unwrap_or_else(|| self.last - 1);
+        Some(Self { first, last })
     }
 }
 
 /// Where bar `bar` is after a bar was inserted at `idx`: the bars from `idx`
 /// on move back by one.
-#[allow(dead_code)] // Score's marks use it (#401)
-pub(crate) fn bar_after_insert(_bar: MeasureIdx, _idx: MeasureIdx) -> MeasureIdx {
-    unimplemented!()
+pub(crate) fn bar_after_insert(bar: MeasureIdx, idx: MeasureIdx) -> MeasureIdx {
+    if bar >= idx { bar + 1 } else { bar }
 }
 
 /// Where bar `bar` is after bar `idx` was removed: the bars after it move
 /// forward by one; `None` for the removed bar itself.
-#[allow(dead_code)] // Score's marks use it (#401)
-pub(crate) fn bar_after_remove(_bar: MeasureIdx, _idx: MeasureIdx) -> Option<MeasureIdx> {
-    unimplemented!()
+pub(crate) fn bar_after_remove(bar: MeasureIdx, idx: MeasureIdx) -> Option<MeasureIdx> {
+    match bar.cmp(&idx) {
+        std::cmp::Ordering::Less => Some(bar),
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Greater => Some(bar - 1),
+    }
 }
 
 #[cfg(test)]
