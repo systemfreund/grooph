@@ -1941,6 +1941,62 @@ mod tests {
         assert_eq!(empty.em, 40.0);
     }
 
+    /// The height of the tallest row of `staff`, its bands included.
+    fn tallest(staff: &StaffLayout) -> f32 {
+        staff.systems.iter().map(|s| s.rect.height()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn a_row_with_bands_above_it_shrinks_to_fit_the_view() {
+        // A section mark on the one bar: its band counts.
+        let mut marked = bars(1);
+        marked.set_section(0, "Intro").unwrap();
+        let (_, plain) = fit_to_height(&bars(1), opts(40.0, wide()), 1.0e4);
+        let view = plain.room.height() * 40.0;
+        let (fitted, staff) = fit_to_height(&marked, opts(40.0, wide()), view);
+        assert!(fitted.em < 40.0, "the band makes the row taller than the view");
+        assert!(tallest(&staff) <= view + 1e-3, "{} in {view}", tallest(&staff));
+        // A tempo change's band counts too.
+        let mut tempo = bars(2);
+        tempo.set_tempo_change(1, Some(96));
+        let (fitted, staff) = fit_to_height(&tempo, opts(40.0, wide()), view);
+        assert!(fitted.em < 40.0);
+        assert!(tallest(&staff) <= view + 1e-3, "{} in {view}", tallest(&staff));
+        // Without bands the fit is as before.
+        let (same, _) = fit_to_height(&bars(2), opts(40.0, wide()), view);
+        assert_eq!(same.em, 40.0);
+    }
+
+    #[test]
+    fn law_fit_counts_bands_over_random_scores_and_views() {
+        let mut rng = grooph_measure::generator::Rng::new(4037);
+        for _ in 0..60 {
+            let n = 1 + rng.below(4);
+            let mut score = bars(n);
+            for bar in 0..n {
+                if rng.chance(0.5) {
+                    score
+                        .set_section(bar, ["A", "Verse", "Chorus 2", "Bridge"][rng.below(4)])
+                        .unwrap();
+                }
+                if bar > 0 && rng.chance(0.5) {
+                    score.set_tempo_change(bar, Some(40 + rng.below(200) as u32));
+                }
+            }
+            let em = 20.0 + rng.below(30) as f32;
+            let height = 40.0 + rng.below(300) as f32;
+            let (fitted, staff) = fit_to_height(&score, opts(em, wide()), height);
+            if fitted.em * staff.scale > LEGIBILITY_FLOOR_EM + 1e-3 {
+                assert!(
+                    tallest(&staff) <= height + 1e-2,
+                    "em {em} → {}: row {} in {height}",
+                    fitted.em,
+                    tallest(&staff)
+                );
+            }
+        }
+    }
+
     /// Rows 70 high, 80 apart, starting at the content's top (`origin`).
     fn row(origin: egui::Pos2, idx: usize) -> Rect {
         let top = origin.y + 80.0 * idx as f32;

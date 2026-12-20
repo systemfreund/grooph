@@ -16,7 +16,7 @@ use crate::score_change::ScoreChange;
 use crate::{Grooph, TransportState};
 use eframe::egui;
 use eframe::egui::{Color32, Painter, Pos2, Rect, Sense, Stroke, Vec2, pos2};
-use grooph_layout::staff_layout::{PlacedMeasure, StaffLayout};
+use grooph_layout::staff_layout::{MarkClear, PlacedMeasure, StaffLayout};
 use grooph_measure::tempo::ScoreTiming;
 use grooph_measure::{BarRange, MeasureIdx};
 
@@ -166,6 +166,23 @@ pub(crate) const FLAG_GRAB: f32 = 44.0;
 /// top right corner, where the bar menu's chip is).
 pub(crate) fn flag_after(range: BarRange, idx: MeasureIdx) -> bool {
     range.last() == idx || range.first() == idx + 1
+}
+
+/// Whether a flag of `range` stands on the barline before bar `idx` (at
+/// its top left corner, where its section mark is).
+#[allow(dead_code, reason = "#403: the section mark keeps clear of it, drawn next")]
+pub(crate) fn flag_before(range: BarRange, idx: MeasureIdx) -> bool {
+    let _ = (range, idx);
+    unimplemented!("#403: the first flag on a bar's starting barline")
+}
+
+/// The room the section mark of bar `idx` keeps free at its barlines, clear
+/// of the flags of `range` standing on them ([`flag_before`], [`flag_after`]),
+/// as the bar menu's chip keeps clear of the flag on its right.
+#[allow(dead_code, reason = "#403: the section mark keeps clear of it, drawn next")]
+pub(crate) fn mark_clear(range: BarRange, idx: MeasureIdx) -> MarkClear {
+    let _ = (range, idx);
+    unimplemented!("#403: the room a section mark keeps from the loop's flags")
 }
 /// The drawn flag's width and height (points).
 const FLAG_WIDTH: f32 = 22.0;
@@ -684,6 +701,155 @@ mod tests {
     /// Mark bar `bar` (from 1) of the score tab's score as section `text`.
     fn mark(app: &mut Grooph, bar: usize, text: &str) {
         app.editor.docs.score.score.set_section(bar - 1, text).unwrap();
+    }
+
+    #[test]
+    fn flag_before_holds_only_on_the_first_bar_of_the_range() {
+        let range = BarRange::new(2, 4).unwrap();
+        assert!(flag_before(range, 2));
+        // The last flag stands after bar 4, on the next bar's row: not before bar 5.
+        assert!(!(0..8).filter(|&i| i != 2).any(|i| flag_before(range, i)));
+        let one = BarRange::new(3, 3).unwrap();
+        assert!(flag_before(one, 3) && !flag_before(one, 4));
+    }
+
+    #[test]
+    fn mark_clear_keeps_room_where_a_flag_stands_on_a_barline_of_the_bar() {
+        let room = FLAG_GRAB / 2.0 + 6.0;
+        let range = BarRange::new(2, 4).unwrap();
+        assert_eq!(mark_clear(range, 2), MarkClear { left: room, right: 0.0 });
+        assert_eq!(mark_clear(range, 3), MarkClear::default());
+        assert_eq!(mark_clear(range, 4), MarkClear { left: 0.0, right: room });
+        assert_eq!(mark_clear(range, 6), MarkClear::default());
+        // Before the first bar `flag_after` holds: room on the right too.
+        assert_eq!(mark_clear(range, 1), MarkClear { left: 0.0, right: room });
+        // A loop of one bar: both flags on it.
+        let one = BarRange::new(3, 3).unwrap();
+        assert_eq!(mark_clear(one, 3), MarkClear { left: room, right: room });
+    }
+
+    /// Bars of `text` with `marks` (bar from 0, text), laid out at em 20
+    /// over 420 × 4000 as the panel lays them out.
+    fn marked_staff(text: &str, marks: &[(usize, &str)]) -> (Score, StaffLayout) {
+        use grooph_layout::staff_layout::{ROOM_BELOW_EM, StaffOpts, build_staff_layout};
+        let mut score = parse_score(text).unwrap();
+        for &(bar, mark) in marks {
+            score.set_section(bar, mark).unwrap();
+        }
+        let em = 20.0;
+        let opts = StaffOpts {
+            rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(420.0, 4000.0)),
+            font_id: egui::FontId::new(em, egui::FontFamily::Proportional),
+            pixels_per_point: 1.0,
+            em,
+            y_offset: 0.0,
+            stem_length_factor: 3.5,
+            stem_thickness_factor: 0.1,
+            accent_displacement: 0.0,
+            min_measure_width_em: 6.0,
+            note_width_em: 0.6,
+            system_spacing_em: 0.5,
+            layout_clef_first: true,
+            time_signature_first: false,
+            room_below_em: ROOM_BELOW_EM,
+            text_rows: Default::default(),
+            chords: None,
+            chords_from: 0,
+            bar_rests: false,
+            veil_hidden_rests: false,
+        };
+        let staff = build_staff_layout(&score, &opts);
+        (score, staff)
+    }
+
+    /// Whether `a` and `b` share more than an edge.
+    fn overlap(a: Rect, b: Rect) -> bool {
+        a.min.x < b.max.x && b.min.x < a.max.x && a.min.y < b.max.y && b.min.y < a.max.y
+    }
+
+    /// The section mark of bar `idx` as drawn with `range` shown: clear of
+    /// its flags. It keeps clear of both grab areas, and a press anywhere
+    /// on it lands in neither, so it starts no flag drag.
+    fn assert_clear_of_flags(staff: &StaffLayout, range: BarRange, idx: MeasureIdx) -> Rect {
+        let placed = staff.placed(idx).unwrap();
+        let mark = placed.section_mark.as_ref().expect("a placed section mark");
+        let drawn = mark.clear_of(mark_clear(range, idx)).expect("room for the mark");
+        let grabs: Vec<Rect> = [LoopEnd::First, LoopEnd::Last]
+            .into_iter()
+            .filter_map(|end| grab_rect(staff, range, end))
+            .collect();
+        let r = drawn.rect;
+        for grab in &grabs {
+            assert!(!overlap(r, *grab), "bar {idx}, {range:?}: {r:?} on the flag's {grab:?}");
+            let inset = r.shrink(1.0);
+            for press in [
+                r.center(),
+                inset.left_top(),
+                inset.right_top(),
+                inset.left_bottom(),
+                inset.right_bottom(),
+            ] {
+                assert!(!grab.contains(press), "a press at {press:?} grabs a flag");
+            }
+        }
+        mark.rect
+    }
+
+    #[test]
+    fn a_section_mark_keeps_clear_of_the_loop_flags_where_the_loop_starts_ends_or_is_one_bar() {
+        let long = "Interlude: the long fill over the toms, then the stop time and the hits";
+        let bars = ["4/4 q q q q"; 4].join(" | ");
+        // The loop starts on a marked bar.
+        let (_, staff) = marked_staff(&bars, &[(1, "A")]);
+        let range = BarRange::new(1, 2).unwrap();
+        let placed = assert_clear_of_flags(&staff, range, 1);
+        let first = grab_rect(&staff, range, LoopEnd::First).unwrap();
+        assert!(overlap(placed, first), "as placed it is on the flag: {placed:?} {first:?}");
+        // The loop ends on a bar with a long mark.
+        let (_, staff) = marked_staff(&bars, &[(2, long)]);
+        let range = BarRange::new(0, 2).unwrap();
+        let placed = assert_clear_of_flags(&staff, range, 2);
+        let last = grab_rect(&staff, range, LoopEnd::Last).unwrap();
+        assert!(overlap(placed, last), "as placed it is on the flag: {placed:?} {last:?}");
+        let bar = staff.placed(2).unwrap().rect;
+        let drawn = staff.placed(2).unwrap().section_mark.as_ref().unwrap();
+        let drawn = drawn.clear_of(mark_clear(range, 2)).unwrap();
+        assert!(drawn.rect.right() <= bar.right() - FLAG_GRAB / 2.0 - 6.0 + 1e-3);
+        // A loop of one bar, both flags on the marked bar.
+        let (_, staff) = marked_staff(&bars, &[(1, long)]);
+        let range = BarRange::new(1, 1).unwrap();
+        assert_clear_of_flags(&staff, range, 1);
+        let bar = staff.placed(1).unwrap().rect;
+        let drawn = staff.placed(1).unwrap().section_mark.as_ref().unwrap();
+        let drawn = drawn.clear_of(mark_clear(range, 1)).unwrap();
+        assert!(drawn.rect.left() >= bar.left() + 30.0 - 1e-3, "{drawn:?}");
+        assert!(drawn.rect.right() <= bar.right() - 28.0 + 1e-3, "{drawn:?}");
+    }
+
+    #[test]
+    fn law_mark_clear_of_loop_flags_over_random_ranges_and_marks() {
+        let mut rng = grooph_measure::generator::Rng::new(4036);
+        let letters: Vec<char> = "ABCDEFGH ijklmnop-1#".chars().collect();
+        for _ in 0..60 {
+            let n = 1 + rng.below(7);
+            let mut marks: Vec<(usize, String)> = Vec::new();
+            for bar in 0..n {
+                if rng.chance(0.6) {
+                    let len = 1 + rng.below(70);
+                    let text: String =
+                        (0..len).map(|_| letters[rng.below(letters.len())]).collect();
+                    let text = if text.trim().is_empty() { "X".to_owned() } else { text };
+                    marks.push((bar, text));
+                }
+            }
+            let marks: Vec<(usize, &str)> = marks.iter().map(|(b, t)| (*b, t.as_str())).collect();
+            let (_, staff) = marked_staff(&vec!["4/4 q q q q"; n].join(" | "), &marks);
+            let first = rng.below(n);
+            let range = BarRange::new(first, first + rng.below(n - first)).unwrap();
+            for &(bar, _) in &marks {
+                assert_clear_of_flags(&staff, range, bar);
+            }
+        }
     }
 
     #[test]
