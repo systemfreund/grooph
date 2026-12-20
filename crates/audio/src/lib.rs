@@ -1330,8 +1330,16 @@ impl MetronomeSource {
             return seek.tick;
         };
         let timing = &self.local_params.plan.timing;
-        let tps = timing.ticks_per_sec_in_measure(timing.measure_at_global_tick(seek.tick))
-            * self.tempo_scale();
+        // The rate of the seek's own bar: under the sync that bar's (see
+        // `sync_bar_scale`), not the cursor's bar's as `tempo_scale` gives.
+        let bar = timing.measure_at_global_tick(seek.tick);
+        let scale = match self.sync_tempo.get() {
+            Some(ratio) => {
+                sync_bar_scale(self.local_params.plan.bpm, timing.bpm_in_measure(bar), ratio)
+            }
+            None => self.tempo_scale(),
+        };
+        let tps = timing.ticks_per_sec_in_measure(bar) * scale;
         let tick = seek.tick + (playout - at) * tps;
         // Past the loop's end it wraps to the loop's start, as the cursor does.
         let loop_start = TickSource::loop_start(timing);
@@ -2868,6 +2876,34 @@ mod sync_tests {
         let want = target + (applied_at - base) * 2.0 * ticks_per_quarter();
         let timed = audio.playback_timed().unwrap();
         assert!(!timed.seek_pending);
+        assert!((timed.tick - want).abs() < 1e-6, "{} vs {want}", timed.tick);
+    }
+
+    #[test]
+    fn under_the_sync_a_seek_into_a_bar_lands_at_that_bars_tempo() {
+        // The cursor starts in the 120 bpm bar; the seek goes into the third
+        // bar, written at 60 bpm. Under the sync at ratio 1.0 that bar runs at
+        // the page's 120, so the landing moves at 120 bpm, not at the cursor's
+        // bar's scale applied to the written 60.
+        let score = two_tempos();
+        let mut audio = Audio::new(120).unwrap();
+        audio.skip_output = true;
+        audio.set_playback_options(clicks());
+        audio.set_sync_tempo(Some(1.0));
+        audio.update(&PlayerState::Playing, 120, &score, 0.0);
+        let mut source = MetronomeSource::with_sample_rate(Arc::clone(&audio.shared_state), RATE);
+        let base = 10.0;
+        source.buffer_playout(base);
+        source.next().unwrap();
+        let target = 8.0 * ticks_per_quarter();
+        audio.seek_at(target, base);
+        audio.update(&PlayerState::Playing, 120, &score, 1.0);
+        for _ in 0..1024 {
+            source.next().unwrap();
+        }
+        let applied_at = base + 1024.0 / f64::from(RATE);
+        let want = target + (applied_at - base) * 2.0 * ticks_per_quarter();
+        let timed = audio.playback_timed().unwrap();
         assert!((timed.tick - want).abs() < 1e-6, "{} vs {want}", timed.tick);
     }
 
