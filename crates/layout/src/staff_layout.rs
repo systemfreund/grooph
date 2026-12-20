@@ -2394,6 +2394,172 @@ mod tests {
             }
         }
     }
+
+    /// The layout without section marks as recorded on origin/main before
+    /// #403 (`GROOPH_BLESS_GOLDEN=1` wrote it there; it is not written
+    /// again since).
+    const GOLDEN_NO_MARKS: &str = include_str!("golden/no_marks.txt");
+
+    /// The scores and options the golden layout is recorded for: the one
+    /// line and the kit, several meters, tempo changes, chords, the rows of
+    /// text above, below and off, and a staff shrunk to the floor.
+    fn golden_cases() -> Vec<(&'static str, Score, StaffOpts)> {
+        use grooph_measure::chord::ChordProgression;
+        use grooph_measure::notation::parse_score;
+        let bar =
+            "4/4 >CR-K:e@R H:e@L Ho-S:e@R H:e@L >S-H:e@R H:e@L S-H:e@R H:e@L ; K:q r:q K:q r:q";
+        let groove = &format!("kit {bar}");
+        let kit_two = "kit 4/4 >S-H:q H:q (S):e H:e H:q ; K:h r:q K:q | \
+                       4/4 H:e H:e r:q H:h ; K:q r:q K:h";
+        let line = "4/4 >q (e) e t8 t8 t8 q | 3/4 q q q | 7/8 e. s e e e s s e";
+        let meters = "5/4 q q q q q | 6/8 e e e e e e | 2/4 s s s s e e | 4/4 q q q q";
+        let wide = Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(420.0, 2000.0));
+        let base = opts(20.0, wide);
+        let above = TextRows { sticking: Some(Side::Above), count: Some(Side::Above) };
+        let below = TextRows { sticking: Some(Side::Below), count: Some(Side::Below) };
+        let chords = Some(ChordProgression::parse("Am F|C G").unwrap());
+        let score = |text: &str, tempo: &[(usize, u32)]| {
+            let mut score = parse_score(text).unwrap();
+            for &(idx, bpm) in tempo {
+                score.set_tempo_change(idx, Some(bpm));
+            }
+            score
+        };
+        let eight = ["4/4 q q q q"; 8].join(" | ");
+        vec![
+            ("line", score(line, &[]), base.clone()),
+            ("line meters", score(meters, &[(2, 90)]), base.clone()),
+            ("kit two voices", score(kit_two, &[]), base.clone()),
+            ("kit text above", score(groove, &[]), StaffOpts { text_rows: above, ..base.clone() }),
+            ("kit text below", score(groove, &[]), StaffOpts { text_rows: below, ..base.clone() }),
+            (
+                "kit split sides",
+                score(&format!("{groove} | {bar}"), &[(1, 132)]),
+                StaffOpts {
+                    text_rows: TextRows { sticking: Some(Side::Above), count: Some(Side::Below) },
+                    ..base.clone()
+                },
+            ),
+            ("eight bars tempo", score(&eight, &[(2, 96), (5, 140)]), base.clone()),
+            (
+                "chords",
+                score(&eight, &[(3, 72)]),
+                StaffOpts { chords: chords.clone(), ..base.clone() },
+            ),
+            (
+                "chords from one, count above",
+                score(line, &[]),
+                StaffOpts {
+                    chords: chords.clone(),
+                    chords_from: 1,
+                    text_rows: TextRows { count: Some(Side::Above), sticking: None },
+                    ..base.clone()
+                },
+            ),
+            (
+                "kit chords sticking above",
+                score(&format!("{kit_two} | {bar}"), &[(2, 60)]),
+                StaffOpts {
+                    chords,
+                    text_rows: TextRows { sticking: Some(Side::Above), count: None },
+                    ..base.clone()
+                },
+            ),
+            (
+                "shrunk to the floor",
+                score("4/4 th th th th th th th th th th th th th th th th s s s s q", &[(0, 80)]),
+                opts(20.0, Rect::from_min_size(Pos2::new(5.0, 7.0), egui::vec2(120.0, 600.0))),
+            ),
+        ]
+    }
+
+    /// The numbers of `layout` that a section mark must leave as they are,
+    /// one item a line, each float to three places.
+    fn golden(name: &str, layout: &StaffLayout) -> String {
+        use std::fmt::Write;
+        let r = |r: Rect| format!("[{:.3} {:.3} {:.3} {:.3}]", r.min.x, r.min.y, r.max.x, r.max.y);
+        let p = |p: Pos2| format!("({:.3} {:.3})", p.x, p.y);
+        let mut out = String::new();
+        let o = &mut out;
+        writeln!(o, "case {name}").unwrap();
+        writeln!(o, "scale {:.3}", layout.scale).unwrap();
+        writeln!(o, "room {:.3} {:.3}", layout.room.above, layout.room.below).unwrap();
+        writeln!(o, "size {:.3} {:.3}", layout.total_size.x, layout.total_size.y).unwrap();
+        for (i, system) in layout.systems.iter().enumerate() {
+            writeln!(o, "system {i} {} {:.3}", r(system.rect), system.y_baseline).unwrap();
+            for placed in &system.measures {
+                writeln!(
+                    o,
+                    " bar {} {} {:.3} clef {} ts {}",
+                    placed.measure_idx,
+                    r(placed.rect),
+                    placed.y_offset,
+                    placed.show_clef,
+                    placed.show_time_signature
+                )
+                .unwrap();
+                for (v, voice) in placed.voices.iter().enumerate() {
+                    let notes: Vec<String> = voice
+                        .notes
+                        .iter()
+                        .map(|n| format!("{}{}", p(n.center), if n.hidden { "h" } else { "" }))
+                        .collect();
+                    writeln!(o, "  voice {v} {}", notes.join(" ")).unwrap();
+                }
+                for row in &placed.text_rows {
+                    let lines: Vec<String> = row.lines.iter().map(|y| format!("{y:.3}")).collect();
+                    writeln!(
+                        o,
+                        "  text {:?} {:?} {} {:.3}",
+                        row.kind,
+                        row.side,
+                        lines.join(" "),
+                        row.line_height
+                    )
+                    .unwrap();
+                }
+                for chord in &placed.chords {
+                    writeln!(o, "  chord {} {:.3} {:.3}", chord.symbol, chord.x, chord.size)
+                        .unwrap();
+                }
+                if let Some(mark) = &placed.tempo_mark {
+                    writeln!(
+                        o,
+                        "  tempo {} {} {} {} {:.3}",
+                        mark.bpm,
+                        r(mark.rect),
+                        p(mark.note.origin),
+                        p(mark.text_pos),
+                        mark.text_size
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        out
+    }
+
+    /// A score without section marks is laid out as on origin/main before
+    /// #403, number for number, over every case of [`golden_cases`].
+    #[test]
+    fn law_no_marks_same_layout_matches_the_golden_layout_recorded_on_main() {
+        let got: String = golden_cases()
+            .iter()
+            .map(|(name, score, o)| {
+                assert!(score.annotations().is_empty(), "{name}");
+                golden(name, &build_staff_layout(score, o))
+            })
+            .collect();
+        if std::env::var_os("GROOPH_BLESS_GOLDEN").is_some() {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/golden/no_marks.txt");
+            std::fs::write(path, &got).unwrap();
+            return;
+        }
+        for (i, (want, got)) in GOLDEN_NO_MARKS.lines().zip(got.lines()).enumerate() {
+            assert_eq!(got, want, "line {} of the golden layout", i + 1);
+        }
+        assert_eq!(got.lines().count(), GOLDEN_NO_MARKS.lines().count());
+    }
 }
 
 #[cfg(test)]
