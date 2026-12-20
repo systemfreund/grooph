@@ -1860,4 +1860,330 @@ mod tests {
             assert!(!score.has_tempo_changes(), "{query}");
         }
     }
+
+    // #402: section marks in shared links (`marks=`).
+
+    /// A one-line 4/4 score of `bars` bars of quarters.
+    fn quarter_bars(bars: usize) -> Score {
+        parse_score(&format!("4/4 {}", vec!["q q q q"; bars].join(" | "))).unwrap()
+    }
+
+    /// `quarter_bars(bars)` as the value of `r`.
+    fn quarter_bars_query(bars: usize) -> String {
+        format!("4/4+{}", vec!["q+q+q+q"; bars].join("+|+"))
+    }
+
+    /// `score` with the section marks `marks` (bar index, text).
+    fn marked(mut score: Score, marks: &[(usize, &str)]) -> Score {
+        for &(bar, text) in marks {
+            score.set_section(bar, text).unwrap();
+        }
+        score
+    }
+
+    /// The URL of `score` as shared from the score tab or practice.
+    fn score_url(score: &Score, score_tab: bool) -> String {
+        let link = SharedLink {
+            bpm: (!score_tab).then_some(90),
+            content: Some(LinkContent::Score(score.clone())),
+            score_tab,
+            ..SharedLink::default()
+        };
+        link.to_url("/").unwrap()
+    }
+
+    /// The raw value of `key` in `url`, if it has one.
+    fn raw_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+        let query = url.split_once('?')?.1;
+        query.split('&').find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+    }
+
+    /// A random mark text: trimmed, not empty, from an alphabet full of the
+    /// bytes a query gives meaning to, and non-ASCII.
+    fn random_mark_text(rng: &mut Rng) -> String {
+        const ALPHABET: [&str; 22] = [
+            " ", ",", ":", "&", "%", "+", "=", "|", "?", "#", "/", "@", ";", "a", "Z", "1", "-",
+            ".", "ä", "é", "🎵", "♩",
+        ];
+        let text: String = (0..1 + rng.below(8)).map(|_| ALPHABET[rng.below(22)]).collect();
+        let text = text.trim();
+        if text.is_empty() { "x".to_owned() } else { text.to_owned() }
+    }
+
+    /// A random score of the generator with random section marks.
+    fn random_marked_score(rng: &mut Rng) -> Score {
+        let mut score = random_score(rng);
+        for bar in 0..score.len() {
+            if rng.chance(0.7) {
+                let text = random_mark_text(rng);
+                score.set_section(bar, &text).unwrap();
+            }
+        }
+        score
+    }
+
+    #[test]
+    fn section_marks_round_trip_with_text_holding_the_query_separators_and_unicode() {
+        let texts = [
+            "Verse 1",
+            "a,b",
+            "x:y",
+            "R&B",
+            "100%",
+            "1+1",
+            "k=v",
+            "A|B",
+            "Strophe ä",
+            "🎵 Coda",
+            "all , : & % + = | ä and spaces",
+        ];
+        let line = quarter_bars(texts.len());
+        let kit = parse_score(&format!(
+            "kit 4/4 {}",
+            vec!["H:q S-H:q H:q S-H:q ; K:h K:h"; texts.len()].join(" | ")
+        ))
+        .unwrap();
+        for base in [line, kit] {
+            let marks: Vec<(usize, &str)> = texts.iter().copied().enumerate().collect();
+            let score = marked(base, &marks);
+            for score_tab in [false, true] {
+                let url = score_url(&score, score_tab);
+                assert_eq!(url.matches("marks=").count(), 1, "{url}");
+                let value = raw_param(&url, "marks").expect(&url);
+                let items: Vec<&str> = value.split(',').collect();
+                assert_eq!(items.len(), texts.len(), "one item per mark: {url}");
+                for (i, item) in items.iter().enumerate() {
+                    let (bar, text) = item.split_once(':').expect(&url);
+                    assert_eq!(bar, (i + 1).to_string(), "{url}");
+                    assert!(
+                        !text.contains([',', ':', '&', '=', '|', ' ']),
+                        "the text of item {item} must be encoded: {url}"
+                    );
+                }
+                let (_, opened) = opened_score(url.strip_prefix("/?").unwrap());
+                assert_eq!(opened.annotations(), score.annotations(), "{url}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hand_written_marks_link_opens_with_its_marks_in_bar_order_and_trimmed() {
+        let query = format!("v=2&r={}&marks=2:B,1:+A+", quarter_bars_query(2));
+        let (_, opened) = opened_score(&query);
+        assert_eq!(opened.section_mark(0), Some("A"), "{query}");
+        assert_eq!(opened.section_mark(1), Some("B"), "{query}");
+        assert_eq!(opened.annotations().len(), 2, "{query}");
+        let url = score_url(&opened, false);
+        assert_eq!(raw_param(&url, "marks"), Some("1:A,2:B"), "{url}");
+    }
+
+    #[test]
+    fn a_mark_bar_must_be_digits_from_one_without_sign_or_leading_zero() {
+        let r = quarter_bars_query(2);
+        for bar in ["+1", "%2B1", "01", "0", "-1", "x", "", "%31", "99999999999999999999999"] {
+            let query = format!("v=2&r={r}&marks={bar}:A");
+            let error = parse_query(&query).expect_err(&query);
+            assert!(error.starts_with("marks:"), "{query}: {error}");
+            assert!(error.contains("bar number"), "{query}: {error}");
+        }
+        assert!(parse_query(&format!("v=2&r={r}&marks=2:A")).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_second_marks_parameter_refuses_the_whole_link() {
+        let r = quarter_bars_query(2);
+        for query in
+            [format!("v=2&r={r}&marks=1:A&marks=2:B"), format!("v=2&marks=1:A&r={r}&marks=1:A")]
+        {
+            let error = parse_query(&query).expect_err(&query);
+            assert!(error.contains("given twice"), "{query}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_marks_link_from_the_app_opens_its_marks_in_the_score() {
+        let query = format!("v=2&r={}&marks=1:Intro,2:Verse+1&p=score", quarter_bars_query(2));
+        let (_, opened) = opened_score(&query);
+        assert_eq!(opened.section_mark(0), Some("Intro"), "{query}");
+        assert_eq!(opened.section_mark(1), Some("Verse 1"), "{query}");
+    }
+
+    #[test]
+    fn law_link_round_trip_over_random_scores_and_section_marks() {
+        let mut rng = Rng::new(402);
+        for i in 0..300 {
+            let score = random_marked_score(&mut rng);
+            let score_tab = rng.chance(0.5);
+            let url = score_url(&score, score_tab);
+            let context = format!("score {i}: {url}");
+            let (_, opened) = opened_score(url.strip_prefix("/?").unwrap());
+            assert_eq!(opened.annotations(), score.annotations(), "{context}");
+            assert!(opened.measures() == score.measures(), "{context}");
+            if !score.annotations().is_empty() {
+                assert_eq!(url.matches("marks=").count(), 1, "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn law_no_marks_no_parameter_over_fixed_and_random_scores() {
+        // The URLs of these scores as written before #402.
+        let mut kit = parse_score("kit 4/4 H:q S-H:q H:q S-H:q ; K:h K:h").unwrap();
+        kit.hidden_rests = HiddenRests::Lower;
+        let fixed = [
+            (parse_score("4/4 q q e e q").unwrap(), false, "/?v=2&bpm=90&r=4/4+q+q+e+e+q"),
+            (
+                kit,
+                true,
+                "/?v=2&r=4/4+%E2%99%A9%3D120+H:q+S-H:q+H:q+S-H:q+%3B+K:h+K:h&hiderests=lower&p=score",
+            ),
+            (
+                parse_score("3/4 q q q | ♩=140 4/4 h h").unwrap(),
+                true,
+                "/?v=2&r=3/4+%E2%99%A9%3D120+q+q+q+%7C+4/4+%E2%99%A9%3D140+h+h&p=score",
+            ),
+        ];
+        for (score, score_tab, want) in fixed {
+            assert_eq!(score_url(&score, score_tab), want);
+        }
+        let mut rng = Rng::new(4020);
+        for i in 0..200 {
+            let score = random_score(&mut rng);
+            let url = score_url(&score, rng.chance(0.5));
+            assert!(raw_param(&url, "marks").is_none(), "score {i}: {url}");
+        }
+    }
+
+    #[test]
+    fn law_marks_need_a_rhythm_over_queries_without_one() {
+        let without_rhythm = [
+            "v=2&ts=4/4",
+            "v=2&ts=7/8&groups=3+2+2",
+            "v=2&sub=8",
+            "v=2&sub=16&lvl=3&bars=4&seed=42",
+            "v=2&bpm=90",
+            "v=2&swing=66",
+            "v=2&chords=Am|F",
+            "v=2&ts=4/4&poly=3:2",
+            "",
+        ];
+        let marks = ["1:A", "1:A,2:B", "1:R%26B", "9:x", "0:A", "1:"];
+        for base in without_rhythm {
+            for value in marks {
+                for query in [format!("{base}&marks={value}"), format!("marks={value}&{base}")] {
+                    let error = parse_query(&query).expect_err(&query);
+                    assert!(error.contains("marks needs a rhythm (r)"), "{query}: {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn law_marks_once_over_repeated_parameters() {
+        let mut rng = Rng::new(4021);
+        for i in 0..100 {
+            let bars = 1 + rng.below(4);
+            let mut pairs = vec![format!("r={}", quarter_bars_query(bars)), "v=2".to_owned()];
+            for _ in 0..2 + rng.below(2) {
+                let bar = 1 + rng.below(bars);
+                let text = strict_percent_encode(&random_mark_text(&mut rng));
+                pairs.push(format!("marks={bar}:{text}"));
+            }
+            // Shuffle: the copies may stand anywhere.
+            for j in (1..pairs.len()).rev() {
+                pairs.swap(j, rng.below(j + 1));
+            }
+            let query = pairs.join("&");
+            let error = parse_query(&query).expect_err(&format!("query {i}: {query}"));
+            assert!(error.contains("given twice"), "query {i}: {query}: {error}");
+        }
+    }
+
+    #[test]
+    fn law_bad_mark_is_refused_by_name_over_generated_bad_items() {
+        let mut rng = Rng::new(4022);
+        for i in 0..100 {
+            let bars = 1 + rng.below(4);
+            // Valid marks first, then a bad item among them.
+            let mut good = Vec::new();
+            for bar in 1..=bars {
+                if rng.chance(0.5) {
+                    let text = strict_percent_encode(&random_mark_text(&mut rng));
+                    good.push(format!("{bar}:{text}"));
+                }
+            }
+            let marked_bar = good.first().map(|item| item.split_once(':').unwrap().0.to_owned());
+            // (raw item, the item as the error quotes it, decoded)
+            let past = format!("{}:Coda", bars + 1 + rng.below(9));
+            let mut bad: Vec<(String, String)> = vec![
+                (past.clone(), past),
+                (format!("{bars}:"), format!("{bars}:")),
+                (format!("{bars}:+++"), format!("{bars}:   ")),
+                ("Chorus".to_owned(), "Chorus".to_owned()),
+                ("01:A".to_owned(), "01:A".to_owned()),
+                ("0:A".to_owned(), "0:A".to_owned()),
+                ("%2B1:A".to_owned(), "+1:A".to_owned()),
+                ("x:A".to_owned(), "x:A".to_owned()),
+            ];
+            if let Some(bar) = marked_bar {
+                bad.push((format!("{bar}:Again"), format!("{bar}:Again")));
+            }
+            let (raw, named) = &bad[rng.below(bad.len())];
+            let mut items = good.clone();
+            items.insert(rng.below(items.len() + 1), raw.clone());
+            let query = format!("v=2&r={}&marks={}", quarter_bars_query(bars), items.join(","));
+            let context = format!("query {i}: {query}");
+            let error = parse_query(&query).expect_err(&context);
+            assert!(error.starts_with("marks:"), "{context}: {error}");
+            assert!(error.contains(named.as_str()), "{context}: {error} does not name {named:?}");
+        }
+        // An empty item is named as such.
+        let r = quarter_bars_query(2);
+        for value in ["", "1:A,,2:B", "1:A,"] {
+            let query = format!("v=2&r={r}&marks={value}");
+            let error = parse_query(&query).expect_err(&query);
+            assert!(error.starts_with("marks:"), "{query}: {error}");
+            assert!(error.contains("empty item"), "{query}: {error}");
+        }
+    }
+
+    /// `score` as saved, with the RON annotations `entries` written into it.
+    fn saved_with_annotations(score: &Score, entries: &[String]) -> Score {
+        let saved = ron::to_string(score).unwrap();
+        assert!(saved.starts_with('(') && !saved.contains("annotations"), "{saved}");
+        ron::from_str(&format!("(annotations:[{}],{}", entries.join(","), &saved[1..])).unwrap()
+    }
+
+    #[test]
+    fn law_foreign_annotations_stay_out_over_random_saved_scores() {
+        use grooph_measure::{Address, Annotation, Payload};
+        let mut rng = Rng::new(4023);
+        for i in 0..100 {
+            let plain = random_score(&mut rng);
+            let mut entries = Vec::new();
+            let mut known = Vec::new();
+            for bar in 0..plain.len() {
+                if rng.chance(0.5) {
+                    let text = random_mark_text(&mut rng);
+                    let annotation =
+                        Annotation { at: Address::Bar(bar), payload: Payload::Section(text) };
+                    entries.push(ron::to_string(&annotation).unwrap());
+                    known.push(annotation);
+                }
+                if rng.chance(0.5) {
+                    // A payload of a newer build.
+                    entries.push(format!("(at:Bar({bar}),payload:Cue(\"x{bar}\"))"));
+                }
+            }
+            let score = saved_with_annotations(&plain, &entries);
+            assert_eq!(score.annotations(), known.as_slice(), "score {i}");
+            let url = score_url(&score, rng.chance(0.5));
+            let context = format!("score {i}: {url}");
+            assert_eq!(raw_param(&url, "marks").is_some(), !known.is_empty(), "{context}");
+            assert!(!url.contains("Cue"), "{context}");
+            let (_, opened) = opened_score(url.strip_prefix("/?").unwrap());
+            assert_eq!(opened.annotations(), known.as_slice(), "{context}");
+            assert!(!ron::to_string(&opened).unwrap().contains("Cue"), "{context}");
+        }
+    }
 }
