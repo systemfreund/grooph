@@ -128,6 +128,20 @@ impl BarRange {
     }
 }
 
+/// Where bar `bar` is after a bar was inserted at `idx`: the bars from `idx`
+/// on move back by one.
+#[allow(dead_code)] // Score's marks use it (#401)
+pub(crate) fn bar_after_insert(_bar: MeasureIdx, _idx: MeasureIdx) -> MeasureIdx {
+    unimplemented!()
+}
+
+/// Where bar `bar` is after bar `idx` was removed: the bars after it move
+/// forward by one; `None` for the removed bar itself.
+#[allow(dead_code)] // Score's marks use it (#401)
+pub(crate) fn bar_after_remove(_bar: MeasureIdx, _idx: MeasureIdx) -> Option<MeasureIdx> {
+    unimplemented!()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +196,54 @@ mod tests {
         assert_eq!(bars(4, 4).after_remove(3), None);
         // All bars: an appended bar stays outside.
         assert_eq!(BarRange::all(4).after_insert(4), BarRange::all(4));
+    }
+
+    #[test]
+    fn a_bar_index_moves_back_after_an_insert_at_or_before_it() {
+        assert_eq!(bar_after_insert(2, 3), 2);
+        assert_eq!(bar_after_insert(3, 3), 4);
+        assert_eq!(bar_after_insert(5, 0), 6);
+    }
+
+    #[test]
+    fn a_bar_index_moves_forward_after_a_remove_before_it_and_the_removed_bar_has_none() {
+        assert_eq!(bar_after_remove(2, 3), Some(2));
+        assert_eq!(bar_after_remove(3, 3), None);
+        assert_eq!(bar_after_remove(5, 0), Some(4));
+    }
+
+    /// `after_insert` as it was written before the shared helper.
+    fn insert_reference(r: BarRange, idx: MeasureIdx) -> BarRange {
+        if idx <= r.first {
+            BarRange { first: r.first + 1, last: r.last + 1 }
+        } else if idx <= r.last {
+            BarRange { last: r.last + 1, ..r }
+        } else {
+            r
+        }
+    }
+
+    /// `after_remove` as it was written before the shared helper.
+    fn remove_reference(r: BarRange, idx: MeasureIdx) -> Option<BarRange> {
+        if idx < r.first {
+            Some(BarRange { first: r.first - 1, last: r.last - 1 })
+        } else if idx <= r.last {
+            (r.first < r.last).then(|| BarRange { last: r.last - 1, ..r })
+        } else {
+            Some(r)
+        }
+    }
+
+    #[test]
+    fn law_bar_range_refactor_unchanged_over_all_small_ranges() {
+        for first in 0..8 {
+            for last in first..8 {
+                let r = BarRange::new(first, last).unwrap();
+                for idx in 0..10 {
+                    assert_eq!(r.after_insert(idx), insert_reference(r, idx), "{r:?} insert {idx}");
+                    assert_eq!(r.after_remove(idx), remove_reference(r, idx), "{r:?} remove {idx}");
+                }
+            }
+        }
     }
 }

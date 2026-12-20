@@ -1,3 +1,4 @@
+use crate::annotation::{Annotation, MarkError, SectionSpan};
 use crate::grid::DEFAULT_GRID;
 use crate::tempo::{DEFAULT_BPM, MAX_BPM, MIN_BPM};
 use crate::{BeatIdx, Instrument, Measure, VoiceBar, VoiceIdx, Voicing};
@@ -294,6 +295,35 @@ impl Score {
                 None => {}
             }
         }
+    }
+
+    /// The score's annotations this build knows, sorted by bar, at most one
+    /// section mark per bar, each inside the score.
+    pub fn annotations(&self) -> &[Annotation] {
+        unimplemented!()
+    }
+
+    /// Mark bar `bar` as the start of the section `text` (trimmed), in place
+    /// of a mark it has.
+    pub fn set_section(&mut self, _bar: MeasureIdx, _text: &str) -> Result<(), MarkError> {
+        unimplemented!()
+    }
+
+    /// Take the section mark off bar `bar`; its text, if it had one.
+    pub fn clear_section(&mut self, _bar: MeasureIdx) -> Option<String> {
+        unimplemented!()
+    }
+
+    /// The section mark on exactly bar `bar`.
+    pub fn section_mark(&self, _bar: MeasureIdx) -> Option<&str> {
+        unimplemented!()
+    }
+
+    /// The section bar `bar` is in: the last mark at or before it, running
+    /// to the bar before the next mark or to the end of the score. `None`
+    /// before the first mark and past the end.
+    pub fn section_at(&self, _bar: MeasureIdx) -> Option<SectionSpan<'_>> {
+        unimplemented!()
     }
 
     /// The measures, taken out of the score: at least one.
@@ -969,5 +999,579 @@ mod tests {
         }
         let old: Score = ron::from_str(SAVED_BEFORE_TEMPOS).unwrap();
         assert_eq!(old.start_bpm(), crate::tempo::DEFAULT_BPM);
+    }
+
+    // #401: annotations, section marks at the start of a bar.
+
+    use crate::BarRange;
+    use crate::annotation::{Address, Payload};
+
+    /// The section marks of `score` as (bar, text), in the score's order.
+    fn marks(score: &Score) -> Vec<(MeasureIdx, String)> {
+        score
+            .annotations()
+            .iter()
+            .map(|a| {
+                let Address::Bar(bar) = a.at;
+                let Payload::Section(text) = &a.payload;
+                (bar, text.clone())
+            })
+            .collect()
+    }
+
+    /// `want` as owned marks, to compare with [`marks`].
+    fn owned(want: &[(MeasureIdx, &str)]) -> Vec<(MeasureIdx, String)> {
+        want.iter().map(|&(bar, text)| (bar, text.to_owned())).collect()
+    }
+
+    /// `n` bars of quarters with the section marks `want`.
+    fn marked(n: usize, want: &[(MeasureIdx, &str)]) -> Score {
+        let mut score = quarter_bars(n);
+        for &(bar, text) in want {
+            score.set_section(bar, text).unwrap();
+        }
+        score
+    }
+
+    /// `score` as saved, with `entries` (RON annotations, comma separated)
+    /// written into it as its `annotations`.
+    fn saved_with_annotations(score: &Score, entries: &str) -> String {
+        let saved = ron::to_string(score).unwrap();
+        assert!(saved.starts_with('(') && !saved.contains("annotations"), "{saved}");
+        format!("(annotations:[{entries}],{}", &saved[1..])
+    }
+
+    /// A section mark at `bar` written as saved.
+    fn saved_mark(bar: MeasureIdx, text: &str) -> String {
+        let annotation =
+            Annotation { at: Address::Bar(bar), payload: Payload::Section(text.to_owned()) };
+        ron::to_string(&annotation).unwrap()
+    }
+
+    /// A random score of 1 to 8 bars, its tempo rule kept, with section
+    /// marks on about a third of its bars.
+    fn random_marked_score(rng: &mut crate::generator::Rng) -> Score {
+        let mut score = random_unruly_score(rng);
+        score.keep_tempo_rule();
+        for bar in 0..score.len() {
+            if rng.below(3) == 0 {
+                score.set_section(bar, ["A", "B", "Verse", "Fill"][rng.below(4)]).unwrap();
+            }
+        }
+        score
+    }
+
+    /// Panics unless every mark lies in the score and the marks are sorted
+    /// with at most one per bar.
+    fn assert_marks_in_order(score: &Score, context: &str) {
+        let bars: Vec<MeasureIdx> = marks(score).into_iter().map(|(bar, _)| bar).collect();
+        assert!(bars.iter().all(|&bar| bar < score.len()), "a mark past the end: {context}");
+        assert!(bars.windows(2).all(|w| w[0] < w[1]), "marks {bars:?} out of order: {context}");
+    }
+
+    /// The marks after inserting a bar at `idx`, as the rule says.
+    fn model_insert(marks: &mut [(MeasureIdx, String)], idx: MeasureIdx) {
+        for (bar, _) in marks.iter_mut().filter(|(bar, _)| *bar >= idx) {
+            *bar += 1;
+        }
+    }
+
+    /// The marks after removing bar `idx`, leaving `len` bars, as the rule
+    /// says: the removed bar's mark moves onto the bar taking its place,
+    /// unless there is none or it has its own.
+    fn model_remove(marks: &mut Vec<(MeasureIdx, String)>, idx: MeasureIdx, len: usize) {
+        let mut orphan = None;
+        let mut kept = Vec::new();
+        for (bar, text) in marks.drain(..) {
+            match bar.cmp(&idx) {
+                std::cmp::Ordering::Less => kept.push((bar, text)),
+                std::cmp::Ordering::Equal => orphan = Some(text),
+                std::cmp::Ordering::Greater => kept.push((bar - 1, text)),
+            }
+        }
+        if let Some(text) = orphan
+            && idx < len
+            && !kept.iter().any(|(bar, _)| *bar == idx)
+        {
+            kept.push((idx, text));
+            kept.sort_by_key(|(bar, _)| *bar);
+        }
+        *marks = kept;
+    }
+
+    #[test]
+    fn a_score_without_marks_saves_no_annotations_and_an_old_save_loads_without_marks() {
+        let plain = quarter_bars(3);
+        let saved = ron::to_string(&plain).unwrap();
+        assert!(!saved.contains("annotations"), "{saved}");
+        assert!(plain.annotations().is_empty());
+        let old: Score = ron::from_str(SAVED_BEFORE_TEMPOS).unwrap();
+        assert!(old.annotations().is_empty());
+    }
+
+    #[test]
+    fn section_marks_are_saved_and_load_back_on_their_bars() {
+        let mut score = marked(4, &[(0, "Intro"), (2, "Verse")]);
+        score.set_tempo_change(1, Some(120));
+        let saved = ron::to_string(&score).unwrap();
+        assert!(saved.contains("Bar(2)") && saved.contains("Section(\"Verse\")"), "{saved}");
+        let back: Score = ron::from_str(&saved).unwrap();
+        assert_eq!(back, score);
+        assert_eq!(marks(&back), owned(&[(0, "Intro"), (2, "Verse")]));
+    }
+
+    #[test]
+    fn marks_past_the_end_and_blank_marks_are_dropped_on_load_and_the_score_still_loads() {
+        let entries = [saved_mark(7, "Coda"), saved_mark(1, "   "), saved_mark(0, "")].join(",");
+        let saved = saved_with_annotations(&quarter_bars(2), &entries);
+        let score: Score = ron::from_str(&saved).unwrap();
+        assert_eq!(score.len(), 2);
+        assert!(score.annotations().is_empty());
+    }
+
+    #[test]
+    fn a_loaded_mark_is_trimmed_sorted_and_kept_whole_however_long() {
+        let long = "A very long name for a section of this song".repeat(2);
+        let entries = [saved_mark(2, &format!("  {long} ")), saved_mark(0, " A ")].join(",");
+        let score: Score =
+            ron::from_str(&saved_with_annotations(&quarter_bars(3), &entries)).unwrap();
+        assert_eq!(marks(&score), owned(&[(0, "A"), (2, &long)]));
+    }
+
+    #[test]
+    fn of_two_saved_marks_on_one_bar_the_first_is_kept() {
+        let entries = [saved_mark(1, "B"), saved_mark(1, "C")].join(",");
+        let score: Score =
+            ron::from_str(&saved_with_annotations(&quarter_bars(3), &entries)).unwrap();
+        assert_eq!(marks(&score), owned(&[(1, "B")]));
+    }
+
+    #[test]
+    fn unknown_annotations_load_beside_known_ones_and_are_written_back_unchanged() {
+        let note = r#"(at:Note(measure:1,tick:0,instrument:Snare),payload:Section("B"))"#;
+        let label = r#"(at:Bar(1),payload:Label("x"))"#;
+        let entries = [saved_mark(0, "A"), note.to_owned(), label.to_owned(), saved_mark(1, "B")];
+        let saved = saved_with_annotations(&quarter_bars(3), &entries.join(","));
+        let score: Score = ron::from_str(&saved).unwrap();
+        assert_eq!(marks(&score), owned(&[(0, "A"), (1, "B")]));
+        let again = ron::to_string(&score).unwrap();
+        assert!(again.contains(note) && again.contains(label), "{again}");
+        let back: Score = ron::from_str(&again).unwrap();
+        assert_eq!(back, score);
+        // Bar edits leave them as they were saved.
+        let mut edited = score.clone();
+        edited.insert(0, edited.measures()[0].clone());
+        edited.remove(2);
+        let edited = ron::to_string(&edited).unwrap();
+        assert!(edited.contains(note) && edited.contains(label), "{edited}");
+    }
+
+    #[test]
+    fn setting_a_section_refuses_a_bar_past_the_end_and_a_blank_name() {
+        let mut score = quarter_bars(2);
+        assert_eq!(score.set_section(2, "A"), Err(MarkError::NoSuchBar));
+        assert_eq!(score.set_section(0, ""), Err(MarkError::Empty));
+        assert_eq!(score.set_section(0, "  \t "), Err(MarkError::Empty));
+        assert!(score.annotations().is_empty());
+        let long = "x".repeat(60);
+        assert_eq!(score.set_section(1, &format!(" {long} ")), Ok(()));
+        assert_eq!(score.section_mark(1), Some(long.as_str()));
+    }
+
+    #[test]
+    fn setting_a_section_on_a_marked_bar_replaces_its_mark_and_clearing_takes_it_off() {
+        let mut score = marked(3, &[(2, "B"), (0, "A")]);
+        assert_eq!(marks(&score), owned(&[(0, "A"), (2, "B")]));
+        score.set_section(2, "Chorus").unwrap();
+        assert_eq!(marks(&score), owned(&[(0, "A"), (2, "Chorus")]));
+        assert_eq!(score.clear_section(0), Some("A".to_owned()));
+        assert_eq!(score.clear_section(1), None);
+        assert_eq!(score.section_mark(0), None);
+        assert_eq!(marks(&score), owned(&[(2, "Chorus")]));
+    }
+
+    #[test]
+    fn a_score_without_marks_has_no_sections() {
+        let score = quarter_bars(4);
+        assert!((0..5).all(|bar| score.section_at(bar).is_none()));
+    }
+
+    #[test]
+    fn a_bar_before_the_first_mark_is_in_no_section_and_one_mark_runs_to_the_end() {
+        let score = marked(4, &[(1, "A")]);
+        assert_eq!(score.section_at(0), None);
+        for bar in 1..4 {
+            let section = score.section_at(bar).unwrap();
+            assert_eq!((section.mark, section.bars), ("A", BarRange::new(1, 3).unwrap()));
+        }
+        assert_eq!(score.section_at(4), None);
+    }
+
+    #[test]
+    fn a_section_runs_from_its_mark_to_the_bar_before_the_next_mark() {
+        let score = marked(5, &[(0, "A"), (2, "B"), (3, "C")]);
+        let at = |bar| score.section_at(bar).map(|s| (s.mark, s.bars.first(), s.bars.last()));
+        assert_eq!(at(1), Some(("A", 0, 1)));
+        assert_eq!(at(2), Some(("B", 2, 2)));
+        assert_eq!(at(4), Some(("C", 3, 4)));
+        assert_eq!(at(5), None);
+    }
+
+    #[test]
+    fn inserting_a_bar_moves_the_marks_at_and_after_it_back() {
+        let mut score = marked(4, &[(0, "A"), (1, "B"), (3, "C")]);
+        let bar = score.measures()[0].clone();
+        score.insert(1, bar);
+        assert_eq!(marks(&score), owned(&[(0, "A"), (2, "B"), (4, "C")]));
+    }
+
+    #[test]
+    fn a_duplicated_bar_has_no_mark_and_its_section_runs_on_over_it() {
+        let mut score = marked(3, &[(0, "A"), (1, "B")]);
+        let copy = score.measures()[1].clone();
+        score.insert(2, copy);
+        assert_eq!(marks(&score), owned(&[(0, "A"), (1, "B")]));
+        let section = score.section_at(2).unwrap();
+        assert_eq!((section.mark, section.bars), ("B", BarRange::new(1, 3).unwrap()));
+    }
+
+    #[test]
+    fn pushing_a_bar_moves_no_mark() {
+        let mut score = marked(2, &[(0, "A"), (1, "B")]);
+        let bar = score.measures()[1].clone();
+        score.push(bar);
+        assert_eq!(marks(&score), owned(&[(0, "A"), (1, "B")]));
+    }
+
+    #[test]
+    fn removing_a_bar_moves_the_marks_after_it_forward() {
+        let mut score = marked(5, &[(0, "A"), (3, "B"), (4, "C")]);
+        score.remove(1);
+        assert_eq!(marks(&score), owned(&[(0, "A"), (2, "B"), (3, "C")]));
+    }
+
+    #[test]
+    fn the_mark_of_a_removed_bar_moves_onto_the_bar_that_takes_its_place() {
+        let mut score = marked(4, &[(0, "A"), (1, "B")]);
+        score.remove(1);
+        assert_eq!(marks(&score), owned(&[(0, "A"), (1, "B")]));
+        // Bar 0 too.
+        score.remove(0);
+        assert_eq!(marks(&score), owned(&[(0, "A")]));
+    }
+
+    #[test]
+    fn the_mark_of_a_one_bar_section_is_dropped_when_the_next_bar_has_its_own() {
+        let mut score = marked(4, &[(0, "A"), (1, "B"), (2, "C")]);
+        score.remove(1);
+        assert_eq!(marks(&score), owned(&[(0, "A"), (1, "C")]));
+    }
+
+    #[test]
+    fn the_mark_of_the_removed_last_bar_is_dropped() {
+        let mut score = marked(3, &[(0, "A"), (2, "Coda")]);
+        score.remove(2);
+        assert_eq!(marks(&score), owned(&[(0, "A")]));
+    }
+
+    #[test]
+    fn a_refused_remove_changes_no_mark() {
+        let mut one = marked(1, &[(0, "A")]);
+        assert!(one.remove(0).is_none());
+        assert_eq!(marks(&one), owned(&[(0, "A")]));
+        let mut two = marked(2, &[(1, "B")]);
+        assert!(two.remove(5).is_none());
+        assert_eq!(marks(&two), owned(&[(1, "B")]));
+    }
+
+    #[test]
+    fn truncating_drops_the_marks_past_the_end() {
+        let mut score = marked(5, &[(0, "A"), (2, "B"), (4, "C")]);
+        score.truncate(3);
+        assert_eq!(marks(&score), owned(&[(0, "A"), (2, "B")]));
+        score.truncate(0);
+        assert_eq!(marks(&score), owned(&[(0, "A")]));
+    }
+
+    #[test]
+    fn tempo_changes_stay_on_their_measures_while_the_marks_follow_their_bars() {
+        let mut score =
+            crate::notation::parse_score("4/4 q q q q | h h | w | q q h | h q q").unwrap();
+        score.set_start_bpm(90);
+        score.set_tempo_change(1, Some(100));
+        score.set_tempo_change(2, Some(120));
+        score.set_tempo_change(3, Some(100));
+        score.set_section(0, "A").unwrap();
+        score.set_section(2, "B").unwrap();
+        let original: Vec<Measure> =
+            score.measures().iter().map(|m| m.clone().without_tempo_change()).collect();
+        let content = |s: &Score| -> Vec<Measure> {
+            s.measures().iter().map(|m| m.clone().without_tempo_change()).collect()
+        };
+
+        let plain =
+            crate::notation::parse_score("4/4 e e e e e e e e").unwrap().measures()[0].clone();
+        score.insert(2, plain.clone());
+        assert_eq!(changes(&score), [None, Some(100), None, Some(120), Some(100), None]);
+        assert_eq!(content(&score)[3], original[2], "the 120 stays on its measure");
+        assert_eq!(marks(&score), owned(&[(0, "A"), (3, "B")]));
+        assert_tempo_rule(&score, "after insert");
+
+        // The 100 after it now repeats the 100 before: the rule clears it.
+        score.remove(3);
+        assert_eq!(changes(&score), [None, Some(100), None, None, None]);
+        assert_eq!(content(&score)[3], original[3]);
+        assert_eq!(marks(&score), owned(&[(0, "A"), (3, "B")]));
+        assert_tempo_rule(&score, "after removing the 120");
+
+        // The bar with the 100 becomes the first: bar 1 has no change.
+        score.remove(0);
+        assert_eq!(changes(&score), [None, None, None, None]);
+        assert_eq!(content(&score)[0], original[1]);
+        assert_eq!(marks(&score), owned(&[(0, "A"), (2, "B")]));
+        assert_tempo_rule(&score, "after removing bar 1");
+
+        score.truncate(2);
+        assert_eq!(content(&score), [original[1].clone(), plain]);
+        assert_eq!(marks(&score), owned(&[(0, "A")]));
+        assert_tempo_rule(&score, "after truncate");
+    }
+
+    /// A random bar edit of `score`: insert, remove, truncate or push. The
+    /// expected marks follow in `want` by the rule.
+    fn random_bar_edit(
+        score: &mut Score,
+        want: &mut Vec<(MeasureIdx, String)>,
+        rng: &mut crate::generator::Rng,
+    ) {
+        let n = score.len();
+        match rng.below(4) {
+            0 => {
+                let idx = rng.below(n + 1);
+                let copy = score.measures()[rng.below(n)].clone().without_tempo_change();
+                score.insert(idx, copy);
+                model_insert(want, idx);
+            }
+            1 => {
+                // Sometimes past the end, or the only bar: refused.
+                let idx = rng.below(n + 1);
+                if score.remove(idx).is_some() {
+                    model_remove(want, idx, score.len());
+                }
+            }
+            2 => {
+                let len = rng.below(n + 1);
+                score.truncate(len);
+                want.retain(|(bar, _)| *bar < len.max(1));
+            }
+            _ => {
+                let last = &score.measures()[n - 1];
+                let empty = last.empty_like(last.time_signature()).without_tempo_change();
+                score.push(empty);
+            }
+        }
+    }
+
+    #[test]
+    fn law_marks_stay_in_score_after_random_bar_edits() {
+        use crate::generator::Rng;
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let mut score = random_marked_score(&mut rng);
+            let mut want = marks(&score);
+            for step in 0..30 {
+                random_bar_edit(&mut score, &mut want, &mut rng);
+                assert_marks_in_order(&score, &format!("seed {seed}, step {step}"));
+            }
+        }
+    }
+
+    #[test]
+    fn law_one_mark_per_bar_after_loading_and_random_bar_edits() {
+        use crate::generator::Rng;
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let plain = random_marked_score(&mut rng);
+            // A save with several marks on the same bars.
+            let entries: Vec<String> = (0..2 * plain.len())
+                .map(|i| saved_mark(rng.below(plain.len()), &format!("M{i}")))
+                .collect();
+            let mut bare = plain.clone();
+            for bar in 0..bare.len() {
+                bare.clear_section(bar);
+            }
+            let saved = saved_with_annotations(&bare, &entries.join(","));
+            let mut score: Score = ron::from_str(&saved).unwrap();
+            assert_marks_in_order(&score, &format!("seed {seed}, loaded"));
+            let mut want = marks(&score);
+            for step in 0..30 {
+                random_bar_edit(&mut score, &mut want, &mut rng);
+                assert_marks_in_order(&score, &format!("seed {seed}, step {step}"));
+                assert_eq!(marks(&score), want, "seed {seed}, step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn law_insert_then_remove_restores_the_marks_for_every_index() {
+        use crate::generator::Rng;
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let score = random_marked_score(&mut rng);
+            for idx in 0..=score.len() {
+                let mut edited = score.clone();
+                let bar = edited.measures()[0].clone().without_tempo_change();
+                edited.insert(idx, bar);
+                assert!(edited.remove(idx).is_some());
+                assert_eq!(edited.annotations(), score.annotations(), "seed {seed}, idx {idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn law_serde_round_trip_keeps_the_marks_and_writes_none_without_them() {
+        use crate::generator::Rng;
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let score = random_marked_score(&mut rng);
+            let saved = ron::to_string(&score).unwrap();
+            let back: Score = ron::from_str(&saved).unwrap();
+            assert_eq!(back, score, "seed {seed}");
+            assert_eq!(back.annotations(), score.annotations(), "seed {seed}");
+            assert_eq!(saved.contains("annotations"), !score.annotations().is_empty());
+            let mut bare = score.clone();
+            for bar in 0..bare.len() {
+                bare.clear_section(bar);
+            }
+            let saved = ron::to_string(&bare).unwrap();
+            assert!(!saved.contains("annotations"), "seed {seed}: {saved}");
+            assert!(ron::from_str::<Score>(&saved).unwrap().annotations().is_empty());
+        }
+    }
+
+    #[test]
+    fn law_edits_in_a_bar_keep_bar_marks_over_random_scores() {
+        use crate::generator::Rng;
+        let kit = crate::notation::parse_score(
+            "kit 4/4 S-H:q H:q H:h ; S:q K:q K:h | H:e H:e S-H:q H:h ; K:h K:h",
+        )
+        .unwrap();
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let mut score = if seed % 2 == 0 { random_marked_score(&mut rng) } else { kit.clone() };
+            if score.annotations().is_empty() {
+                score.set_section(0, "A").unwrap();
+            }
+            let before = score.annotations().to_vec();
+            for bar in 0..score.len() {
+                score.measures_mut()[bar].clean_up();
+                for voicing in Voicing::PRESETS {
+                    if let Some(revoiced) = score.measures()[bar].revoiced(&voicing) {
+                        score.measures_mut()[bar] = revoiced;
+                    }
+                }
+                let _ = score
+                    .current_mut(bar)
+                    .first_voice_mut()
+                    .set_beat(0, crate::Beat::rest(crate::duration::q()));
+            }
+            score.undouble_instruments();
+            assert_eq!(score.annotations(), before, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn law_unknown_annotations_are_kept_over_random_scores() {
+        use crate::generator::Rng;
+        let foreign = [
+            r#"(at:Note(measure:0,tick:0,instrument:Snare),payload:Section("N"))"#,
+            r#"(at:Bar(0),payload:Simile)"#,
+            r#"(at:Span(from:0,to:2),payload:Label("x"))"#,
+        ];
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let score = random_marked_score(&mut rng);
+            let mut bare = score.clone();
+            for bar in 0..bare.len() {
+                bare.clear_section(bar);
+            }
+            let mut entries: Vec<String> =
+                marks(&score).into_iter().map(|(bar, text)| saved_mark(bar, &text)).collect();
+            let unknown: Vec<&str> =
+                foreign.iter().copied().filter(|_| rng.below(2) == 0).collect();
+            for &entry in &unknown {
+                entries.insert(rng.below(entries.len() + 1), entry.to_owned());
+            }
+            let loaded: Score = ron::from_str(&saved_with_annotations(&bare, &entries.join(",")))
+                .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            assert_eq!(loaded.annotations(), score.annotations(), "seed {seed}");
+            let again = ron::to_string(&loaded).unwrap();
+            for entry in &unknown {
+                assert!(again.contains(entry), "seed {seed}: {entry} lost in {again}");
+            }
+            assert_eq!(ron::from_str::<Score>(&again).unwrap(), loaded, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn law_load_cleans_not_refuses_over_random_saves() {
+        use crate::generator::Rng;
+        let long = "Bridge to the last chorus, slower".repeat(2);
+        let texts = ["A", " B ", "   ", "", "Verse  ", long.as_str()];
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let mut bare = random_unruly_score(&mut rng);
+            bare.keep_tempo_rule();
+            let len = bare.len();
+            let saved: Vec<(MeasureIdx, &str)> = (0..rng.below(8))
+                .map(|_| (rng.below(len + 3), texts[rng.below(texts.len())]))
+                .collect();
+            let entries: Vec<String> =
+                saved.iter().map(|&(bar, text)| saved_mark(bar, text)).collect();
+            let score: Score = ron::from_str(&saved_with_annotations(&bare, &entries.join(",")))
+                .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            let mut want: Vec<(MeasureIdx, String)> = Vec::new();
+            for &(bar, text) in &saved {
+                let text = text.trim();
+                if bar < len && !text.is_empty() && !want.iter().any(|(b, _)| *b == bar) {
+                    want.push((bar, text.to_owned()));
+                }
+            }
+            want.sort_by_key(|(bar, _)| *bar);
+            assert_eq!(marks(&score), want, "seed {seed}");
+            assert!(score.same_beats(&bare), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn law_tempo_rule_beside_marks_after_random_bar_edits() {
+        use crate::generator::Rng;
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let mut score = random_marked_score(&mut rng);
+            let mut want = marks(&score);
+            for step in 0..30 {
+                // Each measure tagged by its tempo change before the edit:
+                // a surviving change is the one its measure had.
+                let before: Vec<(Measure, Option<u32>)> = score
+                    .measures()
+                    .iter()
+                    .map(|m| (m.clone().without_tempo_change(), m.tempo_change()))
+                    .collect();
+                random_bar_edit(&mut score, &mut want, &mut rng);
+                let context = format!("seed {seed}, step {step}");
+                assert_tempo_rule(&score, &context);
+                for m in score.measures() {
+                    if let Some(bpm) = m.tempo_change() {
+                        let plain = m.clone().without_tempo_change();
+                        assert!(
+                            before.iter().any(|(b, t)| *b == plain && *t == Some(bpm)),
+                            "a change of {bpm} no measure had: {context}"
+                        );
+                    }
+                }
+                assert_eq!(marks(&score), want, "{context}");
+            }
+        }
     }
 }

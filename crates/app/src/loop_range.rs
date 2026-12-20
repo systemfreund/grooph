@@ -650,4 +650,163 @@ mod tests {
         app.set_loop_range(bars(2, 2));
         assert_eq!(app.score_timing().loop_bars(), bars(2, 2).unwrap());
     }
+
+    // #401: section marks move with their bars, beside the loop range.
+
+    /// The section marks of the shown document as (bar from 1, text).
+    fn marks_of(app: &Grooph) -> Vec<(usize, String)> {
+        use grooph_measure::{Address, Payload};
+        app.editor
+            .doc()
+            .score()
+            .annotations()
+            .iter()
+            .map(|a| {
+                let Address::Bar(bar) = a.at;
+                let Payload::Section(text) = &a.payload;
+                (bar + 1, text.clone())
+            })
+            .collect()
+    }
+
+    fn owned_marks(want: &[(usize, &str)]) -> Vec<(usize, String)> {
+        want.iter().map(|&(bar, text)| (bar, text.to_owned())).collect()
+    }
+
+    /// The section bar `bar` (from 1) is in: its mark, first and last bar.
+    fn section_of(app: &Grooph, bar: usize) -> Option<(String, usize, usize)> {
+        let score = app.editor.doc().score();
+        score
+            .section_at(bar - 1)
+            .map(|s| (s.mark.to_owned(), s.bars.first() + 1, s.bars.last() + 1))
+    }
+
+    /// Mark bar `bar` (from 1) of the score tab's score as section `text`.
+    fn mark(app: &mut Grooph, bar: usize, text: &str) {
+        app.editor.docs.score.score.set_section(bar - 1, text).unwrap();
+    }
+
+    #[test]
+    fn section_marks_and_the_loop_range_follow_their_bars_through_bar_edits() {
+        let mut app = score_tab(6, 3, 5);
+        mark(&mut app, 1, "A");
+        mark(&mut app, 4, "B");
+
+        at_bar(&mut app, 2);
+        app.remove_current_measure();
+        assert_eq!(app.editor.doc().score().len(), 5);
+        assert_eq!(range(&app), bars(2, 4));
+        assert_eq!(marks_of(&app), owned_marks(&[(1, "A"), (3, "B")]));
+        assert_eq!(section_of(&app, 2), Some(("A".to_owned(), 1, 2)));
+        assert_eq!(section_of(&app, 4), Some(("B".to_owned(), 3, 5)));
+
+        // The copy of bar 3 goes in as bar 4, without a mark.
+        at_bar(&mut app, 3);
+        app.duplicate_current_measure();
+        assert_eq!(app.editor.doc().score().len(), 6);
+        assert_eq!(range(&app), bars(2, 5));
+        assert_eq!(marks_of(&app), owned_marks(&[(1, "A"), (3, "B")]));
+        assert_eq!(section_of(&app, 5), Some(("B".to_owned(), 3, 6)));
+
+        // Bar 3 deleted: its mark moves onto the copy.
+        at_bar(&mut app, 3);
+        app.remove_current_measure();
+        assert_eq!(app.editor.doc().score().len(), 5);
+        assert_eq!(range(&app), bars(2, 4));
+        assert_eq!(marks_of(&app), owned_marks(&[(1, "A"), (3, "B")]));
+        assert_eq!(section_of(&app, 4), Some(("B".to_owned(), 3, 5)));
+
+        // The last bar deleted: its mark goes with it.
+        mark(&mut app, 5, "C");
+        at_bar(&mut app, 5);
+        app.remove_current_measure();
+        assert_eq!(app.editor.doc().score().len(), 4);
+        assert_eq!(range(&app), bars(2, 4));
+        assert_eq!(marks_of(&app), owned_marks(&[(1, "A"), (3, "B")]));
+    }
+
+    #[test]
+    fn undo_brings_back_the_mark_of_a_deleted_last_bar() {
+        let mut app = score_tab(3, 1, 3);
+        mark(&mut app, 3, "Coda");
+        let before = app.editor.doc().score().clone();
+        at_bar(&mut app, 3);
+        app.remove_current_measure();
+        assert!(marks_of(&app).is_empty());
+        app.undo();
+        assert_eq!(app.editor.doc().score(), &before);
+        assert_eq!(marks_of(&app), owned_marks(&[(3, "Coda")]));
+    }
+
+    #[test]
+    fn law_undo_restores_dropped_mark_for_every_bar_of_small_scores() {
+        for n in 2..=6 {
+            for bar in 1..=n {
+                // The next bar marked too, or none follows: the mark drops.
+                let mut app = score_tab(n, 1, n);
+                mark(&mut app, bar, "X");
+                if bar < n {
+                    mark(&mut app, bar + 1, "Y");
+                }
+                let before = app.editor.doc().score().clone();
+                at_bar(&mut app, bar);
+                app.remove_current_measure();
+                assert!(
+                    !marks_of(&app).iter().any(|(_, text)| text == "X"),
+                    "{n} bars, bar {bar}: the mark was not dropped"
+                );
+                app.undo();
+                assert_eq!(app.editor.doc().score(), &before, "{n} bars, bar {bar}");
+            }
+        }
+    }
+
+    #[test]
+    fn law_range_and_marks_follow_bars_for_every_edit_of_small_scores() {
+        type Edit = fn(&mut Grooph);
+        let edits: [(&str, Edit); 2] = [
+            ("remove", Grooph::remove_current_measure),
+            ("duplicate", Grooph::duplicate_current_measure),
+        ];
+        for n in 3..=5 {
+            for first in 1..=n {
+                for last in first..=n {
+                    for bar in 1..=n {
+                        for (name, edit) in edits {
+                            let mut app = score_tab(n, first, last);
+                            // Each bar named by its mark, to follow it.
+                            for b in 1..=n {
+                                mark(&mut app, b, &format!("m{b}"));
+                            }
+                            at_bar(&mut app, bar);
+                            edit(&mut app);
+                            let context = format!("{n} bars, {first}..={last}, {name} {bar}");
+                            let after = marks_of(&app);
+                            let len = app.editor.doc().score().len();
+                            assert!(after.iter().all(|(b, _)| *b <= len), "{context}");
+                            let Some(range) = range(&app) else {
+                                assert!(
+                                    name == "remove" && first == last && bar == first,
+                                    "{context}"
+                                );
+                                continue;
+                            };
+                            for (b, text) in &after {
+                                let was: usize = text[1..].parse().unwrap();
+                                assert_eq!(
+                                    range.contains(b - 1),
+                                    (first..=last).contains(&was),
+                                    "{context}: bar {was}, now {b}"
+                                );
+                            }
+                            // The deleted bar's mark drops (the next bar
+                            // has its own or none follows); the rest stay.
+                            let want = if name == "remove" { n - 1 } else { n };
+                            assert_eq!(after.len(), want, "{context}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
