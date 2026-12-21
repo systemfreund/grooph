@@ -305,6 +305,8 @@ impl PlacedSectionMark {
 /// and ends at `limit` at the most: at full size where it fits, else
 /// shrunk to fit, down to [`MIN_SECTION_SCALE`]; then cut, its start and
 /// "…". `None` where not even "…" fits. The text, its size and the box.
+/// The text is set on one line: its line breaks (and runs of white space)
+/// become one space, as the box has room for one line only.
 fn fit_section_mark(
     text: &str,
     left: f32,
@@ -316,6 +318,8 @@ fn fit_section_mark(
     let smallest = full * MIN_SECTION_SCALE;
     let pad = SECTION_PAD_EM * em;
     let room = limit - left - 2.0 * pad;
+    let text = one_line(text);
+    let text = text.as_str();
     let chars = text.chars().count();
     let width = |chars: usize, size: f32| chars as f32 * SECTION_CHAR_EM * size;
     let (text, size) = if width(chars, full) <= room {
@@ -334,6 +338,11 @@ fn fit_section_mark(
     let box_width = width(text.chars().count(), size) + 2.0 * pad;
     let rect = Rect::from_min_size(pos2(left, top), vec2(box_width, SECTION_BOX_EM * em));
     Some((text, size, rect))
+}
+
+/// `text` on one line: its words, one space between each.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The mark of section `text` over the bar from `bar_left` to `bar_right`,
@@ -3053,6 +3062,94 @@ mod tests {
                         };
                         assert!(within(&cleared, right), "{cleared:?} cleared {clear:?}");
                         assert!(cleared.rect.left() >= placed.rect.left() + clear.left - 1e-3);
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`random_marked`] with line breaks put into the texts of its marks.
+    fn random_marked_with_breaks(seed: u64, n: usize) -> Vec<(Score, StaffOpts)> {
+        let mut rng = grooph_measure::generator::Rng::new(seed);
+        let breaks = ["\n", "\r\n", "\n\n", " \n ", "\u{2028}", "\t"];
+        random_marked(seed, n)
+            .into_iter()
+            .map(|(mut score, o)| {
+                for bar in 0..score.len() {
+                    let Some(text) = score.section_mark(bar).map(str::to_owned) else { continue };
+                    let mut broken = String::new();
+                    for c in text.chars() {
+                        broken.push(c);
+                        if rng.chance(0.3) {
+                            broken.push_str(breaks[rng.below(breaks.len())]);
+                        }
+                    }
+                    score.set_section(bar, &format!("{broken}x")).unwrap();
+                }
+                (score, o)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_section_mark_with_line_breaks_is_set_on_one_line_in_its_box() {
+        let (score, o) = eight_bars();
+        let score = with_marks(score, &[(0, "A\nB\r\nC\n\nD"), (1, "ABCD")]);
+        let staff = build_staff_layout(&score, &o);
+        let broken = mark_at(&staff, 0);
+        assert_eq!(broken.text, "A B C D");
+        assert_eq!(broken.full_text, "A\nB\r\nC\n\nD", "the score's text, as written");
+        assert_eq!(broken.rect.height(), SECTION_BOX_EM * o.em * staff.scale);
+        let cleared = broken.clear_of(MarkClear { left: 28.0, right: 0.0 }).unwrap();
+        assert!(!cleared.text.contains(['\n', '\r']), "{cleared:?}");
+    }
+
+    #[test]
+    fn law_section_mark_on_its_bar_holds_with_line_breaks_in_the_text() {
+        for (score, o) in random_marked_with_breaks(4041, 40) {
+            let staff = build_staff_layout(&score, &o);
+            for i in 0..score.len() {
+                let placed = staff.placed(i).unwrap();
+                let placed =
+                    placed.section_mark.as_ref().map(|m| (m.measure_idx, m.full_text.as_str()));
+                assert_eq!(placed, score.section_mark(i).map(|t| (i, t)), "bar {i} of {score:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn law_marks_do_not_overlap_with_line_breaks_in_the_text() {
+        for (score, o) in random_marked_with_breaks(4042, 40) {
+            let staff = build_staff_layout(&score, &o);
+            for i in (0..score.len()).filter(|&i| score.section_mark(i).is_some()) {
+                let placed = staff.placed(i).unwrap();
+                let mark = mark_at(&staff, i);
+                assert!(!mark.text.contains(['\n', '\r', '\u{2028}']), "{mark:?}");
+                let one_line = SECTION_BOX_EM * o.em * staff.scale;
+                assert!((mark.rect.height() - one_line).abs() < 1e-3, "{mark:?}");
+                for (what, r) in what_a_mark_clears(placed) {
+                    assert!(!overlap(mark.rect, r), "bar {i}: on the {what} {r:?}, {mark:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn law_section_mark_within_row_with_line_breaks_in_the_text() {
+        for (score, o) in random_marked_with_breaks(4043, 40) {
+            let staff = build_staff_layout(&score, &o);
+            for system in &staff.systems {
+                for placed in &system.measures {
+                    let Some(mark) = placed.section_mark.as_ref() else { continue };
+                    for clear in [MarkClear::default(), MarkClear { left: 28.0, right: 28.0 }] {
+                        let Some(m) = mark.clear_of(clear) else { continue };
+                        let right = match clear.right > 0.0 {
+                            true => placed.rect.right() - clear.right,
+                            false => system.rect.right(),
+                        };
+                        assert!(m.rect.left() >= placed.rect.left() + clear.left - 1e-3, "{m:?}");
+                        assert!(m.rect.right() <= right + 1e-3, "{m:?} cleared {clear:?}");
+                        assert!(!m.text.contains(['\n', '\r', '\u{2028}']), "{m:?}");
                     }
                 }
             }

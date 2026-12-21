@@ -339,8 +339,7 @@ impl Grooph {
         let menu = BarMenu { metronome, kit, bars, bar: cursor_bar, tempo, clean_up: &clean_up };
         if (resp.secondary_clicked() || resp.long_touched())
             && let Some(pos) = resp.interact_pointer_pos()
-            && let Some(idx) =
-                (0..bars).find(|&idx| staff.placed(idx).is_some_and(|p| p.rect.contains(pos)))
+            && let Some(idx) = menu_bar_at(staff, pos).filter(|&idx| idx < bars)
         {
             bar_action = Some(BarAction::Select(idx));
         }
@@ -720,12 +719,7 @@ impl Grooph {
         if resp.clicked()
             && self.document() == crate::documents::Document::Score
             && let Some(pos) = resp.interact_pointer_pos()
-            && let Some(idx) = (0..self.editor.doc().score().len()).find(|&idx| {
-                staff
-                    .placed(idx)
-                    .and_then(|p| p.tempo_mark.as_ref())
-                    .is_some_and(|mark| mark.rect.expand(4.0).contains(pos))
-            })
+            && let Some(idx) = tempo_mark_at(staff, pos)
         {
             self.open_bar_tempo(idx);
             return;
@@ -912,6 +906,32 @@ pub(crate) fn chords_from(
     }
 }
 
+/// The bar whose menu a right-click or long touch at `pos` opens: the bar
+/// under it, or the bar under the bands above it (a section mark, a tempo
+/// change). Elsewhere `None`, and the menu is the cursor's bar's.
+fn menu_bar_at(staff: &StaffLayout, pos: egui::Pos2) -> Option<usize> {
+    staff.systems.iter().find_map(|system| {
+        let column = |p: &&PlacedMeasure| p.rect.with_min_y(system.rect.top()).contains(pos);
+        system.measures.iter().find(column).map(|p| p.measure_idx)
+    })
+}
+
+/// The bar whose tempo mark ("♩ = 96") a tap at `pos` is on. The mark
+/// takes 4 pt more on each side for the finger, but none of its bar's
+/// section mark above it.
+fn tempo_mark_at(staff: &StaffLayout, pos: egui::Pos2) -> Option<usize> {
+    let measures = staff.systems.iter().flat_map(|s| &s.measures);
+    measures
+        .filter_map(|p| {
+            let mark = p.tempo_mark.as_ref()?;
+            let target = mark.rect.expand(4.0);
+            let top = p.section_mark.as_ref().map_or(target.top(), |s| s.rect.bottom());
+            Some((p.measure_idx, target.with_min_y(target.top().max(top))))
+        })
+        .find(|(_, target)| target.contains(pos))
+        .map(|(idx, _)| idx)
+}
+
 /// The height of the tallest row of `staff`, the bands above it (tempo
 /// change, section mark) included.
 fn tallest_row(staff: &StaffLayout) -> f32 {
@@ -920,7 +940,9 @@ fn tallest_row(staff: &StaffLayout) -> f32 {
 
 fn fit_to_height(score: &Score, opts: StaffOpts, height: f32) -> (StaffOpts, Rc<StaffLayout>) {
     let staff = crate::staff_cache::staff_layout(score, &opts);
-    let row_height = tallest_row(&staff);
+    // At `opts.em`: the layout may have shrunk to fit its width, and
+    // `rescaled` scales `opts.em`, not the shrunk size.
+    let row_height = tallest_row(&staff) / staff.scale;
     if row_height > height && height > 0.0 {
         let floor = LEGIBILITY_FLOOR_EM / opts.em;
         let opts = opts.rescaled((height / row_height).max(floor.min(1.0)));
@@ -1998,6 +2020,159 @@ mod tests {
                     tallest(&staff) <= height + 1e-2,
                     "em {em} → {}: row {} in {height}",
                     fitted.em,
+                    tallest(&staff)
+                );
+            }
+        }
+    }
+
+    /// Eight bars, `marks` (bar, text) as section marks and `tempo` (bar,
+    /// bpm) as tempo changes, laid out one bar a row at `em`.
+    fn marked_staff(em: f32, marks: &[(usize, &str)], tempo: &[(usize, u32)]) -> StaffLayout {
+        let mut score = bars(8);
+        for &(bar, text) in marks {
+            score.set_section(bar, text).unwrap();
+        }
+        for &(bar, bpm) in tempo {
+            score.set_tempo_change(bar, Some(bpm));
+        }
+        grooph_layout::staff_layout::build_staff_layout(&score, &opts(em, wide()))
+    }
+
+    #[test]
+    fn a_right_click_on_a_section_mark_opens_the_menu_of_its_bar() {
+        let staff = marked_staff(20.0, &[(3, "Chorus")], &[(3, 120)]);
+        let placed = staff.placed(3).unwrap();
+        let mark = placed.section_mark.as_ref().unwrap();
+        assert!(!placed.rect.contains(mark.rect.center()), "the mark is above the bar's rect");
+        assert_eq!(menu_bar_at(&staff, mark.rect.center()), Some(3));
+        assert_eq!(menu_bar_at(&staff, placed.tempo_mark.as_ref().unwrap().rect.center()), Some(3));
+        assert_eq!(menu_bar_at(&staff, placed.rect.center()), Some(3));
+        let other = staff.placed(5).unwrap().rect.center();
+        assert_eq!(menu_bar_at(&staff, other), Some(5));
+        // Between the rows: no bar, the cursor's menu as before.
+        let gap = egui::pos2(placed.rect.center().x, staff.systems[3].rect.bottom() + 1.0);
+        assert_eq!(menu_bar_at(&staff, gap), None);
+    }
+
+    #[test]
+    fn a_tap_on_a_section_mark_opens_no_tempo_picker_at_any_size() {
+        for em in [8.0, 10.0, 14.0, 20.0, 30.0] {
+            let staff = marked_staff(em, &[(2, "A")], &[(2, 96)]);
+            let placed = staff.placed(2).unwrap();
+            let section = placed.section_mark.as_ref().unwrap().rect;
+            for y in [section.top(), section.center().y, section.bottom() - 0.01] {
+                for x in [section.left(), section.center().x, section.right() - 0.01] {
+                    let pos = egui::pos2(x, y);
+                    assert_eq!(tempo_mark_at(&staff, pos), None, "em {em}: {pos:?} in {section:?}");
+                }
+            }
+            let tempo = placed.tempo_mark.as_ref().unwrap().rect;
+            assert_eq!(tempo_mark_at(&staff, tempo.center()), Some(2), "em {em}");
+            // Its 4 pt for the finger stay where no section mark is.
+            assert_eq!(tempo_mark_at(&staff, tempo.right_bottom() + egui::vec2(3.0, 3.0)), Some(2));
+            let unmarked = marked_staff(em, &[], &[(2, 96)]);
+            let tempo = unmarked.placed(2).unwrap().tempo_mark.as_ref().unwrap().rect;
+            assert_eq!(
+                tempo_mark_at(&unmarked, tempo.center_top() - egui::vec2(0.0, 3.0)),
+                Some(2)
+            );
+        }
+    }
+
+    /// Random marks and tempo changes on eight bars, at a random em.
+    fn random_marked_staffs(seed: u64) -> Vec<StaffLayout> {
+        let mut rng = grooph_measure::generator::Rng::new(seed);
+        let texts = ["A", "Verse", "Chorus 2", "Bridge", "A very long section name, cut"];
+        (0..60)
+            .map(|_| {
+                let (mut marks, mut tempo) = (Vec::new(), Vec::new());
+                for bar in 0..8 {
+                    if rng.chance(0.5) {
+                        marks.push((bar, texts[rng.below(texts.len())]));
+                    }
+                    if bar > 0 && rng.chance(0.5) {
+                        tempo.push((bar, 40 + rng.below(200) as u32));
+                    }
+                }
+                marked_staff(6.0 + rng.below(40) as f32, &marks, &tempo)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn law_section_mark_on_its_bar_holds_for_the_bar_menu_over_random_scores() {
+        for staff in random_marked_staffs(4039) {
+            for placed in staff.systems.iter().flat_map(|s| &s.measures) {
+                let Some(mark) = &placed.section_mark else { continue };
+                for pos in [mark.rect.center(), mark.rect.left_top(), mark.rect.right_bottom()] {
+                    let pos = pos.clamp(mark.rect.min, mark.rect.max - egui::vec2(0.01, 0.01));
+                    assert_eq!(menu_bar_at(&staff, pos), Some(placed.measure_idx), "{mark:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn law_marks_do_not_overlap_the_tempo_tap_target_over_random_scores() {
+        for staff in random_marked_staffs(4040) {
+            for placed in staff.systems.iter().flat_map(|s| &s.measures) {
+                let Some(mark) = &placed.section_mark else { continue };
+                let r = mark.rect;
+                for i in 0..=4 {
+                    for j in 0..=4 {
+                        let t = egui::vec2(i as f32 / 4.0, j as f32 / 4.0);
+                        let pos = (r.min + t * r.size()).min(r.max - egui::vec2(0.01, 0.01));
+                        assert_eq!(tempo_mark_at(&staff, pos), None, "{pos:?} on {mark:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A rect `width` wide, as tall as `wide`.
+    fn narrow(width: f32) -> Rect {
+        Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1.0e4))
+    }
+
+    #[test]
+    fn a_marked_row_shrunk_to_its_width_still_shrinks_to_fit_the_view() {
+        let mut score = bars(1);
+        score.set_section(0, "Intro").unwrap();
+        let (_, shrunk) = fit_to_height(&score, opts(40.0, narrow(300.0)), 1.0e4);
+        assert!(shrunk.scale < 1.0, "the width shrinks it: {}", shrunk.scale);
+        let view = tallest(&shrunk) * 0.8;
+        let (fitted, staff) = fit_to_height(&score, opts(40.0, narrow(300.0)), view);
+        assert!(fitted.em * staff.scale > LEGIBILITY_FLOOR_EM, "above the floor");
+        assert!(tallest(&staff) <= view + 1e-2, "{} in {view}", tallest(&staff));
+    }
+
+    #[test]
+    fn law_fit_counts_bands_when_the_width_already_shrinks_the_staff() {
+        let mut rng = grooph_measure::generator::Rng::new(4038);
+        for _ in 0..60 {
+            let n = 1 + rng.below(4);
+            let mut score = bars(n);
+            for bar in 0..n {
+                if rng.chance(0.5) {
+                    score
+                        .set_section(bar, ["A", "Verse", "Chorus 2", "Bridge"][rng.below(4)])
+                        .unwrap();
+                }
+                if bar > 0 && rng.chance(0.5) {
+                    score.set_tempo_change(bar, Some(40 + rng.below(200) as u32));
+                }
+            }
+            let em = 20.0 + rng.below(30) as f32;
+            let width = 100.0 + rng.below(300) as f32;
+            let height = 40.0 + rng.below(300) as f32;
+            let (fitted, staff) = fit_to_height(&score, opts(em, narrow(width)), height);
+            if fitted.em * staff.scale > LEGIBILITY_FLOOR_EM + 1e-3 {
+                assert!(
+                    tallest(&staff) <= height + 1e-2,
+                    "em {em} at {width} → {} × {}: row {} in {height}",
+                    fitted.em,
+                    staff.scale,
                     tallest(&staff)
                 );
             }
