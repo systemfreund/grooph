@@ -460,6 +460,9 @@ pub(crate) struct Dialogs {
     pub(crate) voicing_prompt: Option<grooph_measure::Voicing>,
     /// The Songs picker's songbook and search (see `songs_panel`).
     pub(crate) songs: crate::songs_panel::SongsDialog,
+    /// The section mark dialog's text while it is open (see
+    /// `Picker::SectionMark`, #404).
+    pub(crate) section_mark: Option<crate::section_mark::SectionMarkEdit>,
 }
 
 impl Dialogs {

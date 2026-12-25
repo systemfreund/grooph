@@ -818,6 +818,10 @@ impl Grooph {
                 self.ui.dialogs.picker = Some(Picker::Revoice);
                 return;
             }
+            ToolKind::Meta(MetaOp::SectionMark) => {
+                self.open_section_mark(self.editor.doc().cursor().measure_idx);
+                return;
+            }
             ToolKind::Navigate(op) => {
                 self.execute_navigation(op);
                 return;
@@ -1000,7 +1004,7 @@ impl Grooph {
             }
             ToolKind::Voice(op) => self.switch_voice(op == VoiceOp::SwitchOne),
             ToolKind::Edit(_)
-            | ToolKind::Meta(MetaOp::ChangeTimeSignature | MetaOp::Revoice)
+            | ToolKind::Meta(MetaOp::ChangeTimeSignature | MetaOp::Revoice | MetaOp::SectionMark)
             | ToolKind::Navigate(_) => {
                 debug_assert!(false, "non-mutating tool reached execute_mutating_tool");
                 false

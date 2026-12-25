@@ -426,6 +426,9 @@ impl Grooph {
             Some(BarAction::RemoveTempo(idx)) => {
                 self.edit_score_tempo(true, |score| score.set_tempo_change(idx, None));
             }
+            Some(BarAction::SectionMark) => {
+                self.apply_tool(crate::tools::ToolId::MeasureSectionMark.tool())
+            }
             None => {}
         }
     }
@@ -1109,6 +1112,8 @@ enum BarAction {
     TempoChange(usize),
     /// Remove the bar's tempo change.
     RemoveTempo(usize),
+    /// Open the section mark dialog for the cursor's bar (#404).
+    SectionMark,
 }
 
 /// Whether the bar menu of `bar` (from 0) on `doc`'s page offers *Tempo
@@ -1121,6 +1126,14 @@ pub(crate) fn tempo_entries(
 ) -> (bool, bool) {
     let offered = doc == crate::documents::Document::Score && bar > 0;
     (offered, offered && has_change)
+}
+
+/// Whether the bar menu on `doc`'s page offers *Section mark…* (#404):
+/// in Practice and the score tab, not in the metronome.
+#[allow(dead_code)] // The bar menu asks it once the entry is in.
+pub(crate) fn section_mark_offered(doc: crate::documents::Document) -> bool {
+    let _ = doc;
+    unimplemented!()
 }
 
 /// The bar menu's entries: in the metronome's one bar only "Clear".
@@ -2048,5 +2061,31 @@ mod tests {
                 assert_eq!(tempo_entries(doc, bar, false), (false, false), "{doc:?} bar {bar}");
             }
         }
+    }
+
+    #[test]
+    fn the_bar_menu_offers_a_section_mark_in_practice_and_the_score_tab_not_in_the_metronome() {
+        use super::section_mark_offered;
+        use crate::documents::Document;
+        assert!(section_mark_offered(Document::Score));
+        assert!(section_mark_offered(Document::Practice));
+        assert!(!section_mark_offered(Document::Metronome));
+    }
+
+    #[test]
+    fn the_bar_menus_section_mark_opens_the_dialog_for_the_cursors_bar() {
+        use crate::pickers::Picker;
+        use crate::shell::Tab;
+        let cc = crate::test_support::creation_context(egui::Context::default());
+        let mut app = Grooph::new(&cc);
+        app.select_tab(Tab::Score);
+        app.ui.mode = crate::Mode::Edit;
+        let bar =
+            grooph_measure::notation::parse_score("4/4 q q q q").unwrap().measures()[0].clone();
+        app.editor.doc_mut().edit_score(|s| *s = grooph_measure::Score::new(vec![bar; 3]));
+        *app.editor.doc_mut().cursor_mut() = Cursor::at(2, 1);
+        app.apply_bar_action(Some(BarAction::SectionMark));
+        assert_eq!(app.ui.dialogs.picker, Some(Picker::SectionMark(2)));
+        assert_eq!(app.editor.doc().cursor(), Cursor::at(2, 1));
     }
 }
