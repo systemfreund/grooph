@@ -291,6 +291,20 @@ spread across callers.
    above L there; single letters stay on the line next to the notes), one
    where it has stickings, none without; every row of the staff gets the room of the tallest
    (`RowRoom`). `grooph_render` draws them at their lines.
+   A section mark (`Score::section_mark`, #403) becomes the bar's
+   `PlacedMeasure::section_mark`: its text in bold on one line (line breaks
+   become spaces) in a box (Gould), over
+   the start of the bar, in a band above the row's tempo band (and so
+   above the chords, the rows of text and the notes). Only rows with a mark
+   get that band. A text too wide shrinks to half size, then is cut with
+   "…", so the box stays within its row. With a loop shown, the box keeps
+   clear of a flag on its bar's barlines (`loop_range::mark_clear`, passed
+   as `RenderContext::mark_clear`; `PlacedSectionMark::clear_of` fits it
+   between them). A tap on it is a tap above the bar; a right-click or long
+   touch on it opens its bar's menu, as anywhere above a bar
+   (`measure_panel::menu_bar_at`), and the tempo mark's tap target below
+   stops at the box (`tempo_mark_at`). The library's previews show the
+   first bar alone, without the score's annotations.
 6. Kit editing (`grooph-app`'s `kit_palette`): on a staff of several
    instruments the tool grid's first row has a toggle per instrument
    (`Grooph::tap_instrument`): it adds the instrument's head to the cursor's
@@ -1140,8 +1154,8 @@ grooph's metronome runs inside AI chats as an
 - Settings open in a `Modal` picker (`settings_picker`); generator changes go
   through `finish_generator_change`.
 - The staff's em is capped so one row fits the panel's height. The row's
-  height is measured from its laid-out notes (`StaffLayout::room`,
-  `RowRoom::height`).
+  height is measured from its laid-out notes, the tallest row, its tempo
+  and section bands included (`fit_to_height`, `SystemLayout::rect`).
 - Windows narrower than `NARROW_MAX_WIDTH` (600 pt, `StaffView::narrow_screen`)
   get tighter staff spacing, so glyphs are bigger on phones.
 - While a tempo ramp runs, the card shows the tempo being played ("BPM now").

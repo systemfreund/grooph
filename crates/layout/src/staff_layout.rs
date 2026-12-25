@@ -181,6 +181,9 @@ pub struct PlacedMeasure {
     /// The "♩ = 96" mark of its tempo change, in the band above the row
     /// (#385); `None` for a bar without a change.
     pub tempo_mark: Option<PlacedTempoMark>,
+    /// The rehearsal mark of the section starting at it, in the band above
+    /// everything else of the row (#403); `None` for a bar without one.
+    pub section_mark: Option<PlacedSectionMark>,
 }
 
 /// A tempo change's mark above its bar: Bravura's metronome-mark quarter
@@ -243,6 +246,145 @@ fn place_tempo_mark(measure_idx: MeasureIdx, bpm: u32, rect: Rect, em: f32) -> P
     PlacedTempoMark { measure_idx, bpm, rect: mark, note, text_pos, text_size }
 }
 
+/// A section's rehearsal mark over the start of its bar (#403): its text,
+/// bold, in a box (Gould), in a band above everything else of the row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedSectionMark {
+    pub measure_idx: MeasureIdx,
+    /// The section's text as written in the score.
+    pub full_text: String,
+    /// The text drawn: the full text, or its start and "…" where even the
+    /// smallest size does not fit.
+    pub text: String,
+    /// The box; also what the mark covers.
+    pub rect: Rect,
+    /// The text's size, in px.
+    pub text_size: f32,
+    /// Its bar's left and right barlines.
+    pub bar_left: f32,
+    pub bar_right: f32,
+    /// The right end of the row it must stay within.
+    pub row_right: f32,
+    /// The staff's em it was placed at.
+    pub em: f32,
+}
+
+/// Room a section mark keeps free at its bar's barlines, in px: `left`
+/// past the starting barline, `right` before the ending one (0: none).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MarkClear {
+    pub left: f32,
+    pub right: f32,
+}
+
+impl PlacedSectionMark {
+    /// The mark fitted again between `bar_left` + its inset + `clear.left`
+    /// and its right limit: `bar_right - clear.right` where `clear.right >
+    /// 0`, else `row_right`. Shrunk, then cut, by the rule it was placed
+    /// with; `None` where not even "…" fits between the two.
+    pub fn clear_of(&self, clear: MarkClear) -> Option<PlacedSectionMark> {
+        let left = self.bar_left + SECTION_INSET_EM * self.em + clear.left;
+        let limit = match clear.right > 0.0 {
+            true => self.bar_right - clear.right,
+            false => self.row_right,
+        };
+        let (text, text_size, rect) =
+            fit_section_mark(&self.full_text, left, self.rect.top(), limit, self.em)?;
+        Some(PlacedSectionMark { text, text_size, rect, ..self.clone() })
+    }
+
+    fn translate(&mut self, d: Vec2) {
+        self.rect = self.rect.translate(d);
+        self.bar_left += d.x;
+        self.bar_right += d.x;
+        self.row_right += d.x;
+    }
+}
+
+/// `text` as a section mark whose box starts at `left`, its top at `top`,
+/// and ends at `limit` at the most: at full size where it fits, else
+/// shrunk to fit, down to [`MIN_SECTION_SCALE`]; then cut, its start and
+/// "…". `None` where not even "…" fits. The text, its size and the box.
+/// The text is set on one line: its line breaks (and runs of white space)
+/// become one space, as the box has room for one line only.
+fn fit_section_mark(
+    text: &str,
+    left: f32,
+    top: f32,
+    limit: f32,
+    em: f32,
+) -> Option<(String, f32, Rect)> {
+    let full = SECTION_TEXT_EM * em;
+    let smallest = full * MIN_SECTION_SCALE;
+    let pad = SECTION_PAD_EM * em;
+    let room = limit - left - 2.0 * pad;
+    let text = one_line(text);
+    let text = text.as_str();
+    let chars = text.chars().count();
+    let width = |chars: usize, size: f32| chars as f32 * SECTION_CHAR_EM * size;
+    let (text, size) = if width(chars, full) <= room {
+        (text.to_owned(), full)
+    } else if width(chars, smallest) <= room {
+        (text.to_owned(), room / width(chars, 1.0))
+    } else {
+        // As many characters as fit with the "…".
+        let fit = (room / width(1, smallest)).floor();
+        if fit < 1.0 {
+            return None;
+        }
+        let start: String = text.chars().take(fit as usize - 1).collect();
+        (format!("{start}…"), smallest)
+    };
+    let box_width = width(text.chars().count(), size) + 2.0 * pad;
+    let rect = Rect::from_min_size(pos2(left, top), vec2(box_width, SECTION_BOX_EM * em));
+    Some((text, size, rect))
+}
+
+/// `text` on one line: its words, one space between each.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The mark of section `text` over the bar from `bar_left` to `bar_right`,
+/// its box at the top of the band from `band_top`, within the row's end
+/// `row_right`.
+fn place_section_mark(
+    measure_idx: MeasureIdx,
+    text: &str,
+    band_top: f32,
+    (bar_left, bar_right, row_right): (f32, f32, f32),
+    em: f32,
+) -> Option<PlacedSectionMark> {
+    let left = bar_left + SECTION_INSET_EM * em;
+    let (shown, text_size, rect) = fit_section_mark(text, left, band_top, row_right, em)?;
+    Some(PlacedSectionMark {
+        measure_idx,
+        full_text: text.to_owned(),
+        text: shown,
+        rect,
+        text_size,
+        bar_left,
+        bar_right,
+        row_right,
+        em,
+    })
+}
+
+/// The height of the band above a row with a section mark, in em.
+pub const SECTION_MARK_EM: f32 = 0.95;
+/// The height of a section mark's box, in em.
+pub const SECTION_BOX_EM: f32 = 0.75;
+/// The size of a section mark's text, in em.
+pub const SECTION_TEXT_EM: f32 = TEXT_SIZE_EM * 1.25;
+/// The room left and right of the text in the box, in em.
+pub const SECTION_PAD_EM: f32 = 0.15;
+/// About as wide as a bold character sets, in its size.
+pub const SECTION_CHAR_EM: f32 = 0.65;
+/// The box's left past its bar's left barline, in em.
+pub const SECTION_INSET_EM: f32 = 0.1;
+/// The smallest a section mark's text shrinks to, of its size.
+pub const MIN_SECTION_SCALE: f32 = 0.5;
+
 /// One system (row/line of music). Currently always holds exactly one measure.
 #[derive(Debug, Clone)]
 pub struct SystemLayout {
@@ -300,9 +442,13 @@ impl StaffLayout {
                     show_clef: _,
                     show_time_signature: _,
                     tempo_mark,
+                    section_mark,
                 } = placed;
                 *rect = rect.translate(d);
                 if let Some(mark) = tempo_mark {
+                    mark.translate(d);
+                }
+                if let Some(mark) = section_mark {
                     mark.translate(d);
                 }
                 ticks.translate(d.x);
@@ -712,9 +858,12 @@ pub fn build_staff_layout(score: &Score, opts: &StaffOpts) -> StaffLayout {
 
     for (i, ((&width, voices), mut texts)) in widths.iter().zip(laid_out).zip(text_rows).enumerate()
     {
-        // A bar with a tempo change gets a band above its row for the mark.
+        // A bar with a tempo change gets a band above its row for the mark,
+        // one with a section mark a band above that for its box.
         let tempo = score.measures()[i].tempo_change();
-        let band = if tempo.is_some() { TEMPO_MARK_EM * em } else { 0.0 };
+        let section = score.section_mark(i);
+        let band = if tempo.is_some() { TEMPO_MARK_EM * em } else { 0.0 }
+            + if section.is_some() { SECTION_MARK_EM * em } else { 0.0 };
         let rect = Rect::from_min_size(pos2(left, y_acc + band), vec2(width, row_height));
         let row_rect = Rect::from_min_max(pos2(left, y_acc), rect.max);
         // From the line at y = 0 to the row's.
@@ -741,6 +890,8 @@ pub fn build_staff_layout(score: &Score, opts: &StaffOpts) -> StaffLayout {
         };
         max_row_width = max_row_width.max(width);
         let tempo_mark = tempo.map(|bpm| place_tempo_mark(i, bpm, rect, em));
+        let bar = (rect.left(), rect.right(), row_rect.right());
+        let section_mark = section.and_then(|text| place_section_mark(i, text, y_acc, bar, em));
         systems.push(SystemLayout {
             y_baseline: rect.center().y + y_offset,
             rect: row_rect,
@@ -756,6 +907,7 @@ pub fn build_staff_layout(score: &Score, opts: &StaffOpts) -> StaffLayout {
                 show_clef: show_clef[i],
                 show_time_signature: show_ts[i],
                 tempo_mark,
+                section_mark,
             }],
         });
         y_acc += band + row_height + spacing;
@@ -2391,6 +2543,652 @@ mod tests {
                 if !changes {
                     assert_eq!(with.rect.height(), without.rect.height(), "row {row}");
                 }
+            }
+        }
+    }
+
+    /// The layout without section marks as recorded on origin/main before
+    /// #403 (`GROOPH_BLESS_GOLDEN=1` wrote it there; it is not written
+    /// again since).
+    const GOLDEN_NO_MARKS: &str = include_str!("golden/no_marks.txt");
+
+    /// The scores and options the golden layout is recorded for: the one
+    /// line and the kit, several meters, tempo changes, chords, the rows of
+    /// text above, below and off, and a staff shrunk to the floor.
+    fn golden_cases() -> Vec<(&'static str, Score, StaffOpts)> {
+        use grooph_measure::chord::ChordProgression;
+        use grooph_measure::notation::parse_score;
+        let bar =
+            "4/4 >CR-K:e@R H:e@L Ho-S:e@R H:e@L >S-H:e@R H:e@L S-H:e@R H:e@L ; K:q r:q K:q r:q";
+        let groove = &format!("kit {bar}");
+        let kit_two = "kit 4/4 >S-H:q H:q (S):e H:e H:q ; K:h r:q K:q | \
+                       4/4 H:e H:e r:q H:h ; K:q r:q K:h";
+        let line = "4/4 >q (e) e t8 t8 t8 q | 3/4 q q q | 7/8 e. s e e e s s e";
+        let meters = "5/4 q q q q q | 6/8 e e e e e e | 2/4 s s s s e e | 4/4 q q q q";
+        let wide = Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(420.0, 2000.0));
+        let base = opts(20.0, wide);
+        let above = TextRows { sticking: Some(Side::Above), count: Some(Side::Above) };
+        let below = TextRows { sticking: Some(Side::Below), count: Some(Side::Below) };
+        let chords = Some(ChordProgression::parse("Am F|C G").unwrap());
+        let score = |text: &str, tempo: &[(usize, u32)]| {
+            let mut score = parse_score(text).unwrap();
+            for &(idx, bpm) in tempo {
+                score.set_tempo_change(idx, Some(bpm));
+            }
+            score
+        };
+        let eight = ["4/4 q q q q"; 8].join(" | ");
+        vec![
+            ("line", score(line, &[]), base.clone()),
+            ("line meters", score(meters, &[(2, 90)]), base.clone()),
+            ("kit two voices", score(kit_two, &[]), base.clone()),
+            ("kit text above", score(groove, &[]), StaffOpts { text_rows: above, ..base.clone() }),
+            ("kit text below", score(groove, &[]), StaffOpts { text_rows: below, ..base.clone() }),
+            (
+                "kit split sides",
+                score(&format!("{groove} | {bar}"), &[(1, 132)]),
+                StaffOpts {
+                    text_rows: TextRows { sticking: Some(Side::Above), count: Some(Side::Below) },
+                    ..base.clone()
+                },
+            ),
+            ("eight bars tempo", score(&eight, &[(2, 96), (5, 140)]), base.clone()),
+            (
+                "chords",
+                score(&eight, &[(3, 72)]),
+                StaffOpts { chords: chords.clone(), ..base.clone() },
+            ),
+            (
+                "chords from one, count above",
+                score(line, &[]),
+                StaffOpts {
+                    chords: chords.clone(),
+                    chords_from: 1,
+                    text_rows: TextRows { count: Some(Side::Above), sticking: None },
+                    ..base.clone()
+                },
+            ),
+            (
+                "kit chords sticking above",
+                score(&format!("{kit_two} | {bar}"), &[(2, 60)]),
+                StaffOpts {
+                    chords,
+                    text_rows: TextRows { sticking: Some(Side::Above), count: None },
+                    ..base.clone()
+                },
+            ),
+            (
+                "shrunk to the floor",
+                score("4/4 th th th th th th th th th th th th th th th th s s s s q", &[(0, 80)]),
+                opts(20.0, Rect::from_min_size(Pos2::new(5.0, 7.0), egui::vec2(120.0, 600.0))),
+            ),
+        ]
+    }
+
+    /// The numbers of `layout` that a section mark must leave as they are,
+    /// one item a line, each float to three places.
+    fn golden(name: &str, layout: &StaffLayout) -> String {
+        use std::fmt::Write;
+        let r = |r: Rect| format!("[{:.3} {:.3} {:.3} {:.3}]", r.min.x, r.min.y, r.max.x, r.max.y);
+        let p = |p: Pos2| format!("({:.3} {:.3})", p.x, p.y);
+        let mut out = String::new();
+        let o = &mut out;
+        writeln!(o, "case {name}").unwrap();
+        writeln!(o, "scale {:.3}", layout.scale).unwrap();
+        writeln!(o, "room {:.3} {:.3}", layout.room.above, layout.room.below).unwrap();
+        writeln!(o, "size {:.3} {:.3}", layout.total_size.x, layout.total_size.y).unwrap();
+        for (i, system) in layout.systems.iter().enumerate() {
+            writeln!(o, "system {i} {} {:.3}", r(system.rect), system.y_baseline).unwrap();
+            for placed in &system.measures {
+                writeln!(
+                    o,
+                    " bar {} {} {:.3} clef {} ts {}",
+                    placed.measure_idx,
+                    r(placed.rect),
+                    placed.y_offset,
+                    placed.show_clef,
+                    placed.show_time_signature
+                )
+                .unwrap();
+                for (v, voice) in placed.voices.iter().enumerate() {
+                    let notes: Vec<String> = voice
+                        .notes
+                        .iter()
+                        .map(|n| format!("{}{}", p(n.center), if n.hidden { "h" } else { "" }))
+                        .collect();
+                    writeln!(o, "  voice {v} {}", notes.join(" ")).unwrap();
+                }
+                for row in &placed.text_rows {
+                    let lines: Vec<String> = row.lines.iter().map(|y| format!("{y:.3}")).collect();
+                    writeln!(
+                        o,
+                        "  text {:?} {:?} {} {:.3}",
+                        row.kind,
+                        row.side,
+                        lines.join(" "),
+                        row.line_height
+                    )
+                    .unwrap();
+                }
+                for chord in &placed.chords {
+                    writeln!(o, "  chord {} {:.3} {:.3}", chord.symbol, chord.x, chord.size)
+                        .unwrap();
+                }
+                if let Some(mark) = &placed.tempo_mark {
+                    writeln!(
+                        o,
+                        "  tempo {} {} {} {} {:.3}",
+                        mark.bpm,
+                        r(mark.rect),
+                        p(mark.note.origin),
+                        p(mark.text_pos),
+                        mark.text_size
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        out
+    }
+
+    /// A score without section marks is laid out as on origin/main before
+    /// #403, number for number, over every case of [`golden_cases`].
+    #[test]
+    fn law_no_marks_same_layout_matches_the_golden_layout_recorded_on_main() {
+        let got: String = golden_cases()
+            .iter()
+            .map(|(name, score, o)| {
+                assert!(score.annotations().is_empty(), "{name}");
+                golden(name, &build_staff_layout(score, o))
+            })
+            .collect();
+        if std::env::var_os("GROOPH_BLESS_GOLDEN").is_some() {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/golden/no_marks.txt");
+            std::fs::write(path, &got).unwrap();
+            return;
+        }
+        for (i, (want, got)) in GOLDEN_NO_MARKS.lines().zip(got.lines()).enumerate() {
+            assert_eq!(got, want, "line {} of the golden layout", i + 1);
+        }
+        assert_eq!(got.lines().count(), GOLDEN_NO_MARKS.lines().count());
+    }
+
+    #[test]
+    fn law_no_marks_same_layout_places_no_section_mark_in_any_golden_case() {
+        for (name, score, o) in golden_cases() {
+            let staff = build_staff_layout(&score, &o);
+            let marked = staff.systems.iter().flat_map(|s| &s.measures);
+            assert!(marked.clone().all(|p| p.section_mark.is_none()), "{name}");
+        }
+    }
+
+    /// `score` with `marks` (bar, text) set as its section marks.
+    fn with_marks(mut score: Score, marks: &[(usize, &str)]) -> Score {
+        for &(bar, text) in marks {
+            score.set_section(bar, text).unwrap();
+        }
+        score
+    }
+
+    /// The placed section mark of bar `idx`, which must have one.
+    fn mark_at(staff: &StaffLayout, idx: MeasureIdx) -> &PlacedSectionMark {
+        let placed = staff.placed(idx).unwrap();
+        placed.section_mark.as_ref().unwrap_or_else(|| panic!("bar {idx} has no section mark"))
+    }
+
+    /// Whether `a` and `b` share more than an edge.
+    fn overlap(a: Rect, b: Rect) -> bool {
+        a.min.x < b.max.x && b.min.x < a.max.x && a.min.y < b.max.y && b.min.y < a.max.y
+    }
+
+    /// Everything of `placed` a section mark must keep clear of: its rows of
+    /// text over the whole bar, each chord from its x to the bar's end, the
+    /// ink of every note of every voice and the tempo mark.
+    fn what_a_mark_clears(placed: &PlacedMeasure) -> Vec<(String, Rect)> {
+        let bar = placed.rect;
+        let rows = placed.text_rows.iter().map(|row| {
+            let r = Rect::from_x_y_ranges(bar.x_range(), row.top()..=row.bottom());
+            (format!("{:?} row", row.kind), r)
+        });
+        let chord_row = placed.text_rows.iter().find(|r| r.kind == TextRowKind::Chord);
+        let chords = placed.chords.iter().map(move |c| {
+            let row = chord_row.expect("chords have their row");
+            let r = Rect::from_x_y_ranges(c.x..=bar.right(), row.top()..=row.bottom());
+            (format!("chord {}", c.symbol), r)
+        });
+        let ink = placed.voices.iter().flat_map(note_inks).map(|r| ("note ink".to_owned(), r));
+        let tempo = placed.tempo_mark.iter().map(|m| ("tempo mark".to_owned(), m.rect));
+        rows.chain(chords).chain(ink).chain(tempo).collect()
+    }
+
+    use crate::text_rows::TextRowKind;
+
+    #[test]
+    fn a_section_mark_sits_at_the_start_of_its_bar_in_a_band_above_its_row() {
+        let (score, o) = eight_bars();
+        let mut score = with_marks(score, &[(0, "A"), (2, "B")]);
+        score.set_tempo_change(2, Some(96));
+        let staff = build_staff_layout(&score, &o);
+        assert_eq!(staff.scale, 1.0, "em 20 as asked");
+        let first = staff.placed(0).unwrap();
+        let mark = mark_at(&staff, 0);
+        let top = staff.systems[0].rect.top();
+        // At em 20: its box 15 high from the row's top, the bar 19 below
+        // it, 2 px past the bar's left, "A" 6.5 wide and 3 padding a side.
+        assert_eq!(mark.measure_idx, 0);
+        assert_eq!((mark.text.as_str(), mark.full_text.as_str()), ("A", "A"));
+        assert!((mark.rect.top() - top).abs() < 1e-3, "{mark:?}");
+        assert!((mark.rect.height() - 15.0).abs() < 1e-3, "{mark:?}");
+        assert!((first.rect.top() - (top + 19.0)).abs() < 1e-3, "{:?}", first.rect);
+        assert!((mark.rect.left() - (first.rect.left() + 2.0)).abs() < 1e-3, "{mark:?}");
+        assert!((mark.rect.width() - 12.5).abs() < 1e-3, "{mark:?}");
+        assert!((mark.text_size - 10.0).abs() < 1e-3, "{mark:?}");
+        // A bar without a mark has none.
+        assert!(staff.placed(1).unwrap().section_mark.is_none());
+        assert!((3..8).all(|i| staff.placed(i).unwrap().section_mark.is_none()));
+        // Over a tempo change: the mark on top, then the tempo's band (14).
+        let row = staff.systems.iter().find(|s| s.measures[0].measure_idx == 2).unwrap();
+        let third = &row.measures[0];
+        let mark = mark_at(&staff, 2);
+        assert_eq!(mark.text, "B");
+        assert!((mark.rect.top() - row.rect.top()).abs() < 1e-3, "{mark:?}");
+        let tempo = third.tempo_mark.as_ref().unwrap();
+        assert!((tempo.rect.top() - (row.rect.top() + 19.0)).abs() < 1e-3, "{tempo:?}");
+        assert!((third.rect.top() - (row.rect.top() + 33.0)).abs() < 1e-3, "{:?}", third.rect);
+    }
+
+    #[test]
+    fn a_section_mark_lies_above_the_chords_the_text_rows_and_the_notes_however_they_are_set() {
+        use grooph_measure::chord::ChordProgression;
+        use grooph_measure::notation::parse_score;
+        let groove = "kit 4/4 >CR-K:e@R H:e@L Ho-S:e@R H:e@L >S-H:e@R H:e@L S-H:e@R H:e@L ; \
+                      K:q r:q K:q r:q | 4/4 >CR:q@RL S:q@R H:q@L S:q@R ; K:h K:h";
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 800.0));
+        let progression = ChordProgression::parse("Am7/G F#m7b5|C").unwrap();
+        for bits in 0..16u8 {
+            let above = |bit: u8| (bits & bit != 0).then_some(Side::Above);
+            let text_rows = TextRows { count: above(1), sticking: above(2) };
+            let chords = (bits & 4 != 0).then(|| progression.clone());
+            let o = StaffOpts { text_rows, chords, ..opts(20.0, rect) };
+            let mut score = with_marks(parse_score(groove).unwrap(), &[(1, "Chorus")]);
+            if bits & 8 != 0 {
+                score.set_tempo_change(1, Some(144));
+            }
+            let staff = build_staff_layout(&score, &o);
+            let placed = staff.placed(1).unwrap();
+            let mark = mark_at(&staff, 1);
+            for (what, r) in what_a_mark_clears(placed) {
+                assert!(mark.rect.bottom() <= r.top() + 1e-3, "{bits:04b}: over the {what}");
+                assert!(!overlap(mark.rect, r), "{bits:04b}: on the {what} {r:?}, {mark:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_with_a_section_mark_is_taller_by_its_band_and_the_others_keep_their_height() {
+        let (score, o) = eight_bars();
+        let plain = build_staff_layout(&score, &o);
+        let before = row_heights(&plain);
+        let second = plain.systems[1].measures[0].measure_idx;
+        let marked = build_staff_layout(&with_marks(score.clone(), &[(second, "Verse")]), &o);
+        let after = row_heights(&marked);
+        assert!((after[1] - (before[1] + 19.0)).abs() < 1e-3, "{before:?} → {after:?}");
+        for row in (0..before.len()).filter(|&r| r != 1) {
+            assert_eq!(after[row], before[row], "row {row}");
+        }
+        // Over a tempo change too: both bands.
+        let mut both = with_marks(score, &[(second, "Verse")]);
+        both.set_tempo_change(second, Some(96));
+        let after = row_heights(&build_staff_layout(&both, &o));
+        assert!((after[1] - (before[1] + 19.0 + 14.0)).abs() < 1e-3, "{before:?} → {after:?}");
+    }
+
+    #[test]
+    fn a_long_section_mark_shrinks_then_cuts_its_text_to_stay_in_its_row() {
+        use grooph_measure::notation::parse_score;
+        let o = opts(20.0, Rect::from_min_size(Pos2::ZERO, egui::vec2(240.0, 600.0)));
+        let place = |text: &str| {
+            let staff =
+                build_staff_layout(&with_marks(parse_score("2/4 q q").unwrap(), &[(0, text)]), &o);
+            let em = 20.0 * staff.scale;
+            let row = staff.systems[0].rect;
+            (mark_at(&staff, 0).clone(), em, row)
+        };
+        // Room for it: the whole text at full size.
+        let (verse, em, row) = place("Verse");
+        assert_eq!(verse.text, "Verse");
+        assert!((verse.text_size - SECTION_TEXT_EM * em).abs() < 1e-3, "{verse:?}");
+        assert!(verse.rect.right() <= row.right() + 1e-3);
+        // Too wide at full size, not at half: the whole text, smaller, the
+        // box ending at the row's end.
+        let medium = "Pre-chorus into the bridge with the long fill"; // 45 characters
+        let (mark, em, row) = place(medium);
+        assert_eq!(mark.text, medium);
+        let room = row.right() - row.left() - (SECTION_INSET_EM + 2.0 * SECTION_PAD_EM) * em;
+        let size = room / (medium.chars().count() as f32 * SECTION_CHAR_EM);
+        assert!(size < SECTION_TEXT_EM * em && size >= MIN_SECTION_SCALE * SECTION_TEXT_EM * em);
+        assert!((mark.text_size - size).abs() < 1e-2, "{mark:?}, want size {size}");
+        assert!(mark.rect.right() <= row.right() + 1e-3, "{mark:?}");
+        // Too wide even at half size: half size, cut, still in the row.
+        let long = "Interlude: the long fill over the toms, then the stop time and the hits with the horns before the last chorus and the coda"; // 122 characters
+        let (mark, em, row) = place(long);
+        assert_eq!(mark.full_text, long);
+        assert!((mark.text_size - MIN_SECTION_SCALE * SECTION_TEXT_EM * em).abs() < 1e-3);
+        assert!(mark.text.ends_with('…'), "{mark:?}");
+        assert!(long.starts_with(mark.text.trim_end_matches('…')), "{mark:?}");
+        assert!(mark.rect.right() <= row.right() + 1e-3, "{mark:?}");
+    }
+
+    /// A mark "A" at em 20 over a bar from 0 to `width`, as placed.
+    fn hand_placed(text: &str, width: f32) -> PlacedSectionMark {
+        PlacedSectionMark {
+            measure_idx: 0,
+            full_text: text.to_owned(),
+            text: text.to_owned(),
+            rect: Rect::from_min_size(Pos2::new(2.0, 0.0), egui::vec2(12.5, 15.0)),
+            text_size: 10.0,
+            bar_left: 0.0,
+            bar_right: width,
+            row_right: width,
+            em: 20.0,
+        }
+    }
+
+    #[test]
+    fn a_mark_cleared_of_the_barlines_fits_between_them() {
+        let short = hand_placed("A", 420.0);
+        // Past a flag on the left barline: 28 further right, as it was.
+        let left = short.clear_of(MarkClear { left: 28.0, right: 0.0 }).unwrap();
+        assert_eq!(left.rect, short.rect.translate(egui::vec2(28.0, 0.0)));
+        assert_eq!((left.text.as_str(), left.text_size), ("A", 10.0));
+        // A flag on the right barline leaves a short mark where it is.
+        let right = short.clear_of(MarkClear { left: 0.0, right: 28.0 }).unwrap();
+        assert_eq!(right.rect, short.rect);
+        // A long one ends before it, from where it starts.
+        let long = "Interlude: the long fill over the toms, then the stop time and the hits with the horns before the last chorus and the coda"; // 122 characters
+        let wide = hand_placed(long, 420.0);
+        let right = wide.clear_of(MarkClear { left: 0.0, right: 28.0 }).unwrap();
+        assert!((right.rect.left() - 2.0).abs() < 1e-3, "{right:?}");
+        assert!(right.rect.right() <= 392.0 + 1e-3, "{right:?}");
+        // Between both flags of a one-bar loop: half size, cut.
+        let both = wide.clear_of(MarkClear { left: 28.0, right: 28.0 }).unwrap();
+        assert!((both.rect.left() - 30.0).abs() < 1e-3, "{both:?}");
+        assert!(both.rect.right() <= 392.0 + 1e-3, "{both:?}");
+        assert!((both.text_size - 5.0).abs() < 1e-3, "{both:?}");
+        assert!(both.text.ends_with('…'), "{both:?}");
+        // A bar too narrow for even "…" between them shows none.
+        let narrow = hand_placed("A", 60.0);
+        assert_eq!(narrow.clear_of(MarkClear { left: 28.0, right: 28.0 }), None);
+    }
+
+    #[test]
+    fn moving_a_staff_moves_its_section_mark_with_it() {
+        let (score, o) = eight_bars();
+        let mut staff = build_staff_layout(&with_marks(score, &[(3, "Bridge")]), &o);
+        let before = mark_at(&staff, 3).clone();
+        let d = egui::vec2(7.0, -31.0);
+        staff.translate(d);
+        let after = mark_at(&staff, 3);
+        assert_eq!(after.rect, before.rect.translate(d));
+        assert_eq!(
+            (after.bar_left, after.bar_right, after.row_right),
+            (before.bar_left + d.x, before.bar_right + d.x, before.row_right + d.x)
+        );
+    }
+
+    #[test]
+    fn a_tap_on_a_section_mark_is_a_tap_on_its_bar() {
+        let (score, o) = eight_bars();
+        let score = with_marks(score, &[(2, "A")]);
+        let staff = build_staff_layout(&score, &o);
+        let at = mark_at(&staff, 2).rect.center();
+        assert_eq!(hit_test_bar(&staff, at).map(|(idx, _)| idx), Some(2));
+        assert_eq!(hit_test_head(&staff, at, &score).map(|h| h.measure_idx), Some(2));
+    }
+
+    /// A random text of 1 to 60 characters.
+    fn random_text(rng: &mut grooph_measure::generator::Rng) -> String {
+        let letters: Vec<char> = "ABCDEFGHIJ klmnopqrstuvwxyz-12#'".chars().collect();
+        let n = 1 + rng.below(60);
+        let text: String = (0..n).map(|_| letters[rng.below(letters.len())]).collect();
+        match text.trim() {
+            "" => "X".to_owned(),
+            t => t.to_owned(),
+        }
+    }
+
+    /// Random scores with random section marks, tempo changes, rows of text
+    /// and chords: the one line and the kit.
+    fn random_marked(seed: u64, n: usize) -> Vec<(Score, StaffOpts)> {
+        use grooph_measure::chord::ChordProgression;
+        use grooph_measure::notation::parse_score;
+        let mut rng = grooph_measure::generator::Rng::new(seed);
+        let line = ["4/4 q q q q", "3/4 e e q q", "4/4 >q (e) e t8 t8 t8 q", "6/8 e e e e e e"];
+        let kit = [
+            "4/4 >CR-K:e@R H:e@L Ho-S:e@R H:e@L >S-H:e@R H:e@L S-H:e@R H:e@L ; K:q r:q K:q r:q",
+            "4/4 H:e H:e r:q H:h ; K:q r:q K:h",
+        ];
+        let side = |rng: &mut grooph_measure::generator::Rng| match rng.below(3) {
+            0 => None,
+            1 => Some(Side::Above),
+            _ => Some(Side::Below),
+        };
+        (0..n)
+            .map(|_| {
+                let bars = 1 + rng.below(6);
+                let on_kit = rng.chance(0.5);
+                let text: Vec<&str> = (0..bars)
+                    .map(|_| match on_kit {
+                        true => kit[rng.below(kit.len())],
+                        false => line[rng.below(line.len())],
+                    })
+                    .collect();
+                let text =
+                    if on_kit { format!("kit {}", text.join(" | ")) } else { text.join(" | ") };
+                let mut score = parse_score(&text).unwrap();
+                for bar in 0..bars {
+                    if rng.chance(0.5) {
+                        score.set_section(bar, &random_text(&mut rng)).unwrap();
+                    }
+                    if bar > 0 && rng.chance(0.3) {
+                        score.set_tempo_change(bar, Some(40 + rng.below(200) as u32));
+                    }
+                }
+                let width = 140.0 + rng.below(500) as f32;
+                let rect = Rect::from_min_size(Pos2::new(3.0, 5.0), egui::vec2(width, 3000.0));
+                let o = StaffOpts {
+                    text_rows: TextRows { count: side(&mut rng), sticking: side(&mut rng) },
+                    chords: rng
+                        .chance(0.5)
+                        .then(|| ChordProgression::parse("Am7 D9|Gmaj7/B").unwrap()),
+                    ..opts(20.0, rect)
+                };
+                (score, o)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn law_section_mark_on_its_bar_holds_over_random_scores() {
+        for (score, o) in random_marked(4031, 40) {
+            let staff = build_staff_layout(&score, &o);
+            for i in 0..score.len() {
+                let placed = staff.placed(i).unwrap();
+                let placed =
+                    placed.section_mark.as_ref().map(|m| (m.measure_idx, m.full_text.as_str()));
+                assert_eq!(placed, score.section_mark(i).map(|t| (i, t)), "bar {i} of {score:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn law_marks_do_not_overlap_over_random_scores() {
+        for (score, o) in random_marked(4032, 40) {
+            let staff = build_staff_layout(&score, &o);
+            for i in (0..score.len()).filter(|&i| score.section_mark(i).is_some()) {
+                let placed = staff.placed(i).unwrap();
+                let mark = mark_at(&staff, i);
+                for (what, r) in what_a_mark_clears(placed) {
+                    assert!(!overlap(mark.rect, r), "bar {i}: on the {what} {r:?}, {mark:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn law_section_mark_within_row_as_placed_and_cleared_over_random_scores() {
+        let mut rng = grooph_measure::generator::Rng::new(4033);
+        for (score, o) in random_marked(4033, 40) {
+            let staff = build_staff_layout(&score, &o);
+            for system in &staff.systems {
+                for placed in &system.measures {
+                    let Some(mark) = placed.section_mark.as_ref().or_else(|| {
+                        score.section_mark(placed.measure_idx).map(|_| panic!("unplaced mark"))
+                    }) else {
+                        continue;
+                    };
+                    let within = |m: &PlacedSectionMark, right: f32| {
+                        m.rect.left() >= placed.rect.left() - 1e-3 && m.rect.right() <= right + 1e-3
+                    };
+                    assert!(within(mark, system.rect.right()), "{mark:?} in {:?}", system.rect);
+                    let clear = MarkClear {
+                        left: if rng.chance(0.5) { 28.0 } else { 0.0 },
+                        right: if rng.chance(0.5) { 28.0 } else { 0.0 },
+                    };
+                    if let Some(cleared) = mark.clear_of(clear) {
+                        let right = match clear.right > 0.0 {
+                            true => placed.rect.right() - clear.right,
+                            false => system.rect.right(),
+                        };
+                        assert!(within(&cleared, right), "{cleared:?} cleared {clear:?}");
+                        assert!(cleared.rect.left() >= placed.rect.left() + clear.left - 1e-3);
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`random_marked`] with line breaks put into the texts of its marks.
+    fn random_marked_with_breaks(seed: u64, n: usize) -> Vec<(Score, StaffOpts)> {
+        let mut rng = grooph_measure::generator::Rng::new(seed);
+        let breaks = ["\n", "\r\n", "\n\n", " \n ", "\u{2028}", "\t"];
+        random_marked(seed, n)
+            .into_iter()
+            .map(|(mut score, o)| {
+                for bar in 0..score.len() {
+                    let Some(text) = score.section_mark(bar).map(str::to_owned) else { continue };
+                    let mut broken = String::new();
+                    for c in text.chars() {
+                        broken.push(c);
+                        if rng.chance(0.3) {
+                            broken.push_str(breaks[rng.below(breaks.len())]);
+                        }
+                    }
+                    score.set_section(bar, &format!("{broken}x")).unwrap();
+                }
+                (score, o)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_section_mark_with_line_breaks_is_set_on_one_line_in_its_box() {
+        let (score, o) = eight_bars();
+        let score = with_marks(score, &[(0, "A\nB\r\nC\n\nD"), (1, "ABCD")]);
+        let staff = build_staff_layout(&score, &o);
+        let broken = mark_at(&staff, 0);
+        assert_eq!(broken.text, "A B C D");
+        assert_eq!(broken.full_text, "A\nB\r\nC\n\nD", "the score's text, as written");
+        assert_eq!(broken.rect.height(), SECTION_BOX_EM * o.em * staff.scale);
+        let cleared = broken.clear_of(MarkClear { left: 28.0, right: 0.0 }).unwrap();
+        assert!(!cleared.text.contains(['\n', '\r']), "{cleared:?}");
+    }
+
+    #[test]
+    fn law_section_mark_on_its_bar_holds_with_line_breaks_in_the_text() {
+        for (score, o) in random_marked_with_breaks(4041, 40) {
+            let staff = build_staff_layout(&score, &o);
+            for i in 0..score.len() {
+                let placed = staff.placed(i).unwrap();
+                let placed =
+                    placed.section_mark.as_ref().map(|m| (m.measure_idx, m.full_text.as_str()));
+                assert_eq!(placed, score.section_mark(i).map(|t| (i, t)), "bar {i} of {score:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn law_marks_do_not_overlap_with_line_breaks_in_the_text() {
+        for (score, o) in random_marked_with_breaks(4042, 40) {
+            let staff = build_staff_layout(&score, &o);
+            for i in (0..score.len()).filter(|&i| score.section_mark(i).is_some()) {
+                let placed = staff.placed(i).unwrap();
+                let mark = mark_at(&staff, i);
+                assert!(!mark.text.contains(['\n', '\r', '\u{2028}']), "{mark:?}");
+                let one_line = SECTION_BOX_EM * o.em * staff.scale;
+                assert!((mark.rect.height() - one_line).abs() < 1e-3, "{mark:?}");
+                for (what, r) in what_a_mark_clears(placed) {
+                    assert!(!overlap(mark.rect, r), "bar {i}: on the {what} {r:?}, {mark:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn law_section_mark_within_row_with_line_breaks_in_the_text() {
+        for (score, o) in random_marked_with_breaks(4043, 40) {
+            let staff = build_staff_layout(&score, &o);
+            for system in &staff.systems {
+                for placed in &system.measures {
+                    let Some(mark) = placed.section_mark.as_ref() else { continue };
+                    for clear in [MarkClear::default(), MarkClear { left: 28.0, right: 28.0 }] {
+                        let Some(m) = mark.clear_of(clear) else { continue };
+                        let right = match clear.right > 0.0 {
+                            true => placed.rect.right() - clear.right,
+                            false => system.rect.right(),
+                        };
+                        assert!(m.rect.left() >= placed.rect.left() + clear.left - 1e-3, "{m:?}");
+                        assert!(m.rect.right() <= right + 1e-3, "{m:?} cleared {clear:?}");
+                        assert!(!m.text.contains(['\n', '\r', '\u{2028}']), "{m:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn law_marked_row_taller_by_band_over_random_scores() {
+        for (score, o) in random_marked(4034, 40) {
+            let mut plain = score.clone();
+            for i in 0..plain.len() {
+                plain.clear_section(i);
+            }
+            let (with, without) = (build_staff_layout(&score, &o), build_staff_layout(&plain, &o));
+            assert_eq!(with.scale, without.scale);
+            let band = SECTION_MARK_EM * o.em * with.scale;
+            for (row, (a, b)) in with.systems.iter().zip(&without.systems).enumerate() {
+                let marked = a.measures.iter().any(|m| score.section_mark(m.measure_idx).is_some());
+                let want = b.rect.height() + if marked { band } else { 0.0 };
+                assert!((a.rect.height() - want).abs() < 1e-3, "row {row}: {a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn law_translate_moves_marks_over_random_scores_and_moves() {
+        let mut rng = grooph_measure::generator::Rng::new(4035);
+        for (score, o) in random_marked(4035, 30) {
+            let mut staff = build_staff_layout(&score, &o);
+            let before: Vec<PlacedSectionMark> = (0..score.len())
+                .filter(|&i| score.section_mark(i).is_some())
+                .map(|i| mark_at(&staff, i).clone())
+                .collect();
+            let d = egui::vec2(rng.below(200) as f32 - 100.0, rng.below(400) as f32 - 200.0);
+            staff.translate(d);
+            for mark in before {
+                let after = mark_at(&staff, mark.measure_idx);
+                assert_eq!(after.rect, mark.rect.translate(d), "by {d:?}");
+                assert_eq!(after.row_right, mark.row_right + d.x);
             }
         }
     }

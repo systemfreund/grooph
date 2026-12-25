@@ -12,7 +12,9 @@ use eframe::egui;
 use eframe::egui::{Color32, Rangef, Stroke};
 use grooph_layout::glyphs;
 use grooph_layout::staff::Staff;
-use grooph_layout::staff_layout::{PlacedTempoMark, StaffLayout, StaffOpts};
+use grooph_layout::staff_layout::{
+    MarkClear, PlacedSectionMark, PlacedTempoMark, StaffLayout, StaffOpts,
+};
 use grooph_layout::text_rows::TextRowKind;
 use grooph_measure::counting::CountConfig;
 use grooph_measure::{Cursor, MeasureIdx, Score, StaffKind, VoiceIdx};
@@ -61,6 +63,9 @@ pub struct RenderContext<'a> {
     /// flags, rests), as the veiled rests are: the layer a silent bar
     /// silences while the other plays on.
     pub faded: Option<(MeasureIdx, VoiceIdx)>,
+    /// Bars whose section mark keeps room free at its barlines, clear of
+    /// what stands on them (the loop's flags).
+    pub mark_clear: Vec<(MeasureIdx, MarkClear)>,
 }
 
 impl<'a> RenderContext<'a> {
@@ -78,6 +83,7 @@ impl<'a> RenderContext<'a> {
             loop_bars: 0..score.len(),
             marks: PlaybackMarks::Line,
             faded: None,
+            mark_clear: Vec::new(),
         }
     }
 
@@ -164,6 +170,16 @@ pub fn draw_staff(ui: &mut egui::Ui, ctx: &RenderContext) {
             if let Some(mark) = &placed.tempo_mark {
                 draw_tempo_mark(ui.painter(), mark, &staff_opts.font_id.family, color);
             }
+            if let Some(mark) = &placed.section_mark {
+                let clear = ctx.mark_clear.iter().find(|(idx, _)| *idx == placed.measure_idx);
+                let mark = match clear {
+                    Some((_, clear)) => mark.clear_of(*clear),
+                    None => Some(mark.clone()),
+                };
+                if let Some(mark) = mark {
+                    draw_section_mark(ui.painter(), &mark, color);
+                }
+            }
             // The rows of text along the bar, where the layout put them:
             // clear of this bar's own notes, on their side of the staff.
             for row in &placed.text_rows {
@@ -211,6 +227,25 @@ fn draw_tempo_mark(
     for dx in [0.0, bold] {
         let at = mark.text_pos + egui::vec2(dx, 0.0);
         painter.text(at, egui::Align2::LEFT_CENTER, mark.text(), font.clone(), color);
+    }
+}
+
+/// A section's rehearsal mark: its box, and its text centred in it in bold
+/// (drawn twice, whole pixels apart: egui's font has no bold face).
+fn draw_section_mark(painter: &egui::Painter, mark: &PlacedSectionMark, color: Color32) {
+    let ppp = painter.ctx().pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let width = snap(0.06 * mark.text_size).max(1.0 / ppp);
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(snap(mark.rect.left()), snap(mark.rect.top())),
+        egui::pos2(snap(mark.rect.right()), snap(mark.rect.bottom())),
+    );
+    painter.rect_stroke(rect, 0.0, Stroke::new(width, color), egui::StrokeKind::Inside);
+    let font = egui::FontId::proportional(mark.text_size);
+    let bold = (0.07 * mark.text_size * ppp).round().max(1.0) / ppp;
+    for dx in [-bold / 2.0, bold / 2.0] {
+        let at = mark.rect.center() + egui::vec2(dx, 0.0);
+        painter.text(at, egui::Align2::CENTER_CENTER, &mark.text, font.clone(), color);
     }
 }
 
