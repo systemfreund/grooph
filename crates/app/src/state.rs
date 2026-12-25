@@ -476,7 +476,7 @@ impl Dialogs {
 
     /// Closes the open picker: the one that opened it comes back. Ends what
     /// lives only while a picker is open (tap tempo, the drum map list's
-    /// listening, a pending confirmation).
+    /// listening, a pending confirmation, the section mark's text).
     pub(crate) fn close_picker(&mut self) {
         if self.picker.take() == Some(Picker::DrumMap) {
             self.drum_map = None;
@@ -485,6 +485,7 @@ impl Dialogs {
         self.delete_drum_map = None;
         self.tap_tempo.reset();
         self.tempo_edit = None;
+        self.section_mark = None;
     }
 }
 

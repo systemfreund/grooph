@@ -335,7 +335,16 @@ impl Grooph {
         let kit = !self.staff_model().one_line();
         let has_change = self.editor.doc().score().tempo_change(cursor_bar).is_some();
         let tempo = tempo_entries(self.document(), cursor_bar, has_change);
-        let menu = BarMenu { metronome, kit, bars, bar: cursor_bar, tempo, clean_up: &clean_up };
+        let section_mark = section_mark_offered(self.document());
+        let menu = BarMenu {
+            metronome,
+            kit,
+            bars,
+            bar: cursor_bar,
+            tempo,
+            section_mark,
+            clean_up: &clean_up,
+        };
         if (resp.secondary_clicked() || resp.long_touched())
             && let Some(pos) = resp.interact_pointer_pos()
             && let Some(idx) =
@@ -1130,10 +1139,8 @@ pub(crate) fn tempo_entries(
 
 /// Whether the bar menu on `doc`'s page offers *Section mark…* (#404):
 /// in Practice and the score tab, not in the metronome.
-#[allow(dead_code)] // The bar menu asks it once the entry is in.
 pub(crate) fn section_mark_offered(doc: crate::documents::Document) -> bool {
-    let _ = doc;
-    unimplemented!()
+    doc != crate::documents::Document::Metronome
 }
 
 /// The bar menu's entries: in the metronome's one bar only "Clear".
@@ -1147,6 +1154,8 @@ struct BarMenu<'a> {
     /// change…* and *Remove tempo change* (see [`tempo_entries`]).
     bar: usize,
     tempo: (bool, bool),
+    /// Whether it offers *Section mark…* (see [`section_mark_offered`]).
+    section_mark: bool,
     /// Whether "Clean up bar" would change the bar; greyed out otherwise.
     /// Asked only while the menu is shown.
     clean_up: &'a dyn Fn() -> bool,
@@ -1171,6 +1180,9 @@ impl BarMenu<'_> {
         }
         if self.tempo.1 && row(ui, "Remove tempo change".into(), true) {
             *action = Some(BarAction::RemoveTempo(self.bar));
+        }
+        if self.section_mark && row(ui, "Section mark…".into(), true) {
+            *action = Some(BarAction::SectionMark);
         }
         if !self.metronome && row(ui, "Duplicate bar".into(), true) {
             *action = Some(BarAction::Duplicate);

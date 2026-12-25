@@ -4,12 +4,12 @@
 //! undo step; the cursor stays where it is.
 
 use crate::Grooph;
-use eframe::egui::Ui;
-use grooph_measure::{MeasureIdx, Score};
+use crate::pickers::{Picker, ROW_HEIGHT, note_focused_field};
+use eframe::egui::{self, Button, Id, Key, RichText, TextEdit, Ui};
+use grooph_measure::{Address, MeasureIdx, Payload, Score};
 
 /// The most characters the dialog's field takes for a mark: the limit #401
 /// leaves to the editor (the model has none).
-#[allow(dead_code)] // The dialog's field enforces it.
 pub(crate) const MAX_SECTION_MARK_CHARS: usize = 24;
 
 /// The section mark dialog while it is open (`Picker::SectionMark`).
@@ -29,7 +29,6 @@ pub(crate) struct SectionMarkEdit {
 
 /// How the section mark dialog was left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // The dialog's buttons answer with it.
 pub(crate) enum SectionMarkAnswer {
     /// OK: set or rename the mark to the field's text.
     Set,
@@ -41,48 +40,135 @@ pub(crate) enum SectionMarkAnswer {
 
 /// The letter after the highest single-letter mark of `score` (A to Z,
 /// either case), `A` with none, `None` after `Z`.
-#[allow(dead_code)] // The dialog asks it once it is in.
 pub(crate) fn next_section_letter(score: &Score) -> Option<char> {
-    let _ = score;
-    unimplemented!()
+    let highest = score
+        .annotations()
+        .iter()
+        .filter_map(|a| {
+            let (Address::Bar(_), Payload::Section(text)) = (&a.at, &a.payload);
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if c.is_ascii_alphabetic() => Some(c.to_ascii_uppercase()),
+                _ => None,
+            }
+        })
+        .max();
+    match highest {
+        None => Some('A'),
+        Some('Z') => None,
+        Some(c) => Some(char::from(c as u8 + 1)),
+    }
 }
 
 impl Grooph {
     /// Open the section mark dialog for bar `bar` of the shown document: not
     /// in the metronome, nor for a bar past the end.
     pub(crate) fn open_section_mark(&mut self, bar: MeasureIdx) {
-        let _ = bar;
-        unimplemented!()
+        let score = self.editor.doc().score();
+        if self.metronome_mode() || bar >= score.len() {
+            return;
+        }
+        let mark = score.section_mark(bar);
+        let edit = SectionMarkEdit {
+            bar,
+            text: mark.unwrap_or_default().to_owned(),
+            had_mark: mark.is_some(),
+            suggestion: next_section_letter(score).map(String::from),
+        };
+        self.ui.dialogs.open(Picker::SectionMark(bar));
+        self.ui.dialogs.section_mark = Some(edit);
     }
 
     /// Close the section mark dialog with `answer`.
-    #[allow(dead_code)] // The dialog's buttons call it.
     pub(crate) fn answer_section_mark(&mut self, answer: SectionMarkAnswer) {
-        let _ = answer;
-        unimplemented!()
+        let Some(edit) = self.ui.dialogs.section_mark.take() else {
+            return;
+        };
+        if self.ui.dialogs.picker == Some(Picker::SectionMark(edit.bar)) {
+            self.ui.dialogs.close_picker();
+        }
+        match answer {
+            SectionMarkAnswer::Set => {
+                self.set_section_mark(edit.bar, &edit.text);
+            }
+            SectionMarkAnswer::Remove => {
+                self.remove_section_mark(edit.bar);
+            }
+            SectionMarkAnswer::Cancel => {}
+        }
     }
 
     /// Mark bar `bar` of the shown document as section `text` (trimmed), one
     /// undo step; whether it changed. Not in the metronome.
-    #[allow(dead_code)]
     pub(crate) fn set_section_mark(&mut self, bar: MeasureIdx, text: &str) -> bool {
-        let _ = (bar, text);
-        unimplemented!()
+        let text = text.trim();
+        if self.metronome_mode() || self.editor.doc().score().section_mark(bar) == Some(text) {
+            return false;
+        }
+        self.with_undo_snapshot(|app| {
+            app.editor.doc_mut().edit_score(|s| s.set_section(bar, text).is_ok()).unwrap_or(false)
+        })
     }
 
     /// Take the mark off bar `bar` of the shown document, one undo step;
     /// whether it had one. Not in the metronome.
-    #[allow(dead_code)]
     pub(crate) fn remove_section_mark(&mut self, bar: MeasureIdx) -> bool {
-        let _ = bar;
-        unimplemented!()
+        if self.metronome_mode() || self.editor.doc().score().section_mark(bar).is_none() {
+            return false;
+        }
+        self.with_undo_snapshot(|app| {
+            app.editor.doc_mut().edit_score(|s| s.clear_section(bar).is_some()).unwrap_or(false)
+        })
     }
 
     /// The dialog's body: the field and OK / Remove / Cancel. Whether one of
     /// the buttons closed it.
     pub(crate) fn section_mark_editor(&mut self, ui: &mut Ui, bar: MeasureIdx) -> bool {
-        let _ = (ui, bar);
-        unimplemented!()
+        let Some(edit) = self.ui.dialogs.section_mark.as_mut().filter(|e| e.bar == bar) else {
+            // Nothing to edit: close.
+            return true;
+        };
+        // The field keeps the focus: typing goes there from the start.
+        let id = Id::unique("section_mark_field");
+        if ui.memory(|m| m.focused().is_none()) {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        let field = ui.add(
+            TextEdit::singleline(&mut edit.text)
+                .id(id)
+                .char_limit(MAX_SECTION_MARK_CHARS)
+                .hint_text(edit.suggestion.clone().unwrap_or_default())
+                .font(egui::FontId::proportional(19.0))
+                .desired_width(f32::INFINITY),
+        );
+        if field.has_focus() {
+            note_focused_field(ui.ctx(), field.rect);
+        }
+        let valid = !edit.text.trim().is_empty();
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let had_mark = edit.had_mark;
+        ui.add_space(12.0);
+        let mut answer = (entered && valid).then_some(SectionMarkAnswer::Set);
+        ui.horizontal(|ui| {
+            let size = egui::vec2(72.0, ROW_HEIGHT);
+            let button = |text: &str| Button::new(RichText::new(text).size(17.0)).min_size(size);
+            if ui.add_enabled(valid, button("OK")).clicked() {
+                answer = Some(SectionMarkAnswer::Set);
+            }
+            if had_mark && ui.add(button("Remove")).clicked() {
+                answer = Some(SectionMarkAnswer::Remove);
+            }
+            if ui.add(button("Cancel")).clicked() {
+                answer = Some(SectionMarkAnswer::Cancel);
+            }
+        });
+        match answer {
+            Some(answer) => {
+                self.answer_section_mark(answer);
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -337,6 +423,8 @@ mod tests {
             time += 0.1;
             frame(&ctx, time, events, |ui| app.settings_picker(ui))
         };
+        // A modal's first frame only measures it: nothing shows yet.
+        run(&mut app, vec![]);
         let widgets = run(&mut app, vec![]);
         assert!(shows(&widgets, "OK"));
         assert!(shows(&widgets, "Cancel"));
@@ -355,8 +443,133 @@ mod tests {
         assert!(closed(&app));
         // A marked bar offers Remove.
         app.open_section_mark(0);
+        run(&mut app, vec![]);
         let widgets = run(&mut app, vec![]);
         assert!(shows(&widgets, "Remove"));
+    }
+
+    /// Esc with the field focused, as a key event in a frame.
+    #[cfg(not(target_os = "android"))]
+    fn press_escape(app: &mut Grooph, ctx: &eframe::egui::Context, time: f64) {
+        use eframe::egui::{Event, Key, Modifiers};
+        let key = |pressed| Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        crate::test_support::frame(ctx, time, vec![key(true), key(false)], |ui| {
+            app.settings_picker(ui)
+        });
+    }
+
+    /// The field takes the focus whenever nothing has it (wider than "when
+    /// the dialog opens"): Esc must still close the dialog, changing
+    /// nothing, on every bar of the generated scores.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn law_cancel_changes_nothing_by_esc_while_the_field_keeps_the_focus() {
+        for case in generated() {
+            for bar in 0..case.len() {
+                let ctx = eframe::egui::Context::default();
+                let cc = crate::test_support::creation_context(ctx.clone());
+                let mut app = Grooph::new(&cc);
+                app.select_tab(Tab::Score);
+                app.ui.mode = crate::Mode::Edit;
+                let score = score(&case);
+                app.editor.doc_mut().edit_score(|s| *s = score);
+                app.editor.docs.score.dirty = false;
+                let (before, history) = (marks(&app), steps(&app));
+                app.open_section_mark(bar);
+                for time in [0.1, 0.2] {
+                    crate::test_support::frame(&ctx, time, vec![], |ui| app.settings_picker(ui));
+                }
+                assert!(ctx.memory(|m| m.focused()).is_some(), "{case:?} bar {bar}");
+                app.ui.dialogs.section_mark.as_mut().unwrap().text = "Typed".to_owned();
+                press_escape(&mut app, &ctx, 0.3);
+                assert!(closed(&app), "{case:?} bar {bar}");
+                assert_eq!(marks(&app), before, "{case:?} bar {bar}");
+                assert_eq!(steps(&app), history, "{case:?} bar {bar}");
+                assert!(!dirty(&app), "{case:?} bar {bar}");
+                // Esc closed the dialog only: the editor stays open.
+                assert_eq!(app.ui.mode, crate::Mode::Edit, "{case:?} bar {bar}");
+            }
+        }
+    }
+
+    /// `answer_section_mark` closes the picker only when it is this bar's
+    /// dialog, and answers nothing without an edit; `section_mark_editor`
+    /// closes a section mark picker that has no edit. Over those states the
+    /// laws hold: an edit is still one undo step, Cancel and a missing edit
+    /// change nothing.
+    #[test]
+    fn law_one_edit_one_undo_and_law_cancel_changes_nothing_when_the_picker_and_the_edit_disagree()
+    {
+        for case in generated() {
+            for bar in 0..case.len() {
+                // The edit without its picker (closed in between): OK still
+                // is one undo step, undone by one undo.
+                let mut app = editing(Tab::Score, &case);
+                let (before, history) = (marks(&app), steps(&app));
+                app.ui.dialogs.section_mark = Some(SectionMarkEdit {
+                    bar,
+                    text: "New mark".to_owned(),
+                    had_mark: case[bar].is_some(),
+                    suggestion: None,
+                });
+                app.answer_section_mark(SectionMarkAnswer::Set);
+                assert_eq!(steps(&app), history + 1, "{case:?} bar {bar}");
+                app.undo();
+                assert_eq!(marks(&app), before, "{case:?} bar {bar}");
+                // Another picker open under an edit: it stays, Cancel changes
+                // nothing.
+                let mut app = editing(Tab::Score, &case);
+                app.ui.dialogs.open(Picker::Bpm);
+                app.ui.dialogs.section_mark = Some(SectionMarkEdit {
+                    bar,
+                    text: "Typed".to_owned(),
+                    had_mark: false,
+                    suggestion: None,
+                });
+                app.answer_section_mark(SectionMarkAnswer::Cancel);
+                assert_eq!(app.ui.dialogs.picker, Some(Picker::Bpm), "{case:?} bar {bar}");
+                assert_eq!(app.ui.dialogs.section_mark, None, "{case:?} bar {bar}");
+                assert_eq!((marks(&app), steps(&app)), (before.clone(), history));
+                // No edit at all: every answer changes nothing.
+                for answer in [SectionMarkAnswer::Set, SectionMarkAnswer::Remove] {
+                    let mut app = editing(Tab::Score, &case);
+                    app.ui.dialogs.open(Picker::SectionMark(bar));
+                    app.answer_section_mark(answer);
+                    assert_eq!((marks(&app), steps(&app)), (before.clone(), history));
+                    assert!(!dirty(&app), "{case:?} bar {bar} {answer:?}");
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn law_cancel_changes_nothing_when_a_section_mark_picker_shows_without_an_edit() {
+        for case in generated() {
+            for bar in 0..case.len() {
+                let ctx = eframe::egui::Context::default();
+                let cc = crate::test_support::creation_context(ctx.clone());
+                let mut app = Grooph::new(&cc);
+                app.select_tab(Tab::Score);
+                let score = score(&case);
+                app.editor.doc_mut().edit_score(|s| *s = score);
+                app.editor.docs.score.dirty = false;
+                let (before, history) = (marks(&app), steps(&app));
+                app.ui.dialogs.open(Picker::SectionMark(bar));
+                for time in [0.1, 0.2] {
+                    crate::test_support::frame(&ctx, time, vec![], |ui| app.settings_picker(ui));
+                }
+                assert!(closed(&app), "{case:?} bar {bar}");
+                assert_eq!((marks(&app), steps(&app)), (before, history), "{case:?} bar {bar}");
+                assert!(!dirty(&app), "{case:?} bar {bar}");
+            }
+        }
     }
 
     // The laws of the plan, each over generated scores.

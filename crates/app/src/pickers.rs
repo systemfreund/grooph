@@ -612,7 +612,9 @@ impl Grooph {
             ui.add_space(12.0);
             // The drum map list goes back to the device it belongs to.
             let done = if picker == Picker::DrumMap { "Back" } else { "Done" };
-            picked || wide_button(ui, done, 19.0, ROW_HEIGHT).clicked()
+            // The section mark dialog has its own OK / Remove / Cancel.
+            let own_buttons = matches!(picker, Picker::SectionMark(_));
+            picked || (!own_buttons && wide_button(ui, done, 19.0, ROW_HEIGHT).clicked())
         });
         let visible = platform::visible_rect(&ctx);
         let keyboard_up = visible.height() < ctx.content_rect().height() - 1.0;
