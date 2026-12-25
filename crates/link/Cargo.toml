@@ -9,5 +9,8 @@ rust-version.workspace = true
 [dependencies]
 grooph-measure = { workspace = true }
 
+[dev-dependencies]
+ron = { workspace = true }
+
 [lints]
 workspace = true

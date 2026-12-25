@@ -2386,6 +2386,30 @@ mod tests {
     }
 
     #[test]
+    fn a_link_opens_its_section_marks_and_sharing_writes_them_back() {
+        use super::Grooph;
+
+        // From the score tab and from practice (a one-line rhythm without p).
+        for page in ["&p=score", ""] {
+            let cc = crate::test_support::creation_context(eframe::egui::Context::default());
+            let mut app = Grooph::new(&cc);
+            app.ui.view.show_score_tab = true;
+            let query = format!("v=2&r=4/4+q+q+q+q+%7C+h+h&marks=1:A,2:R%26B+x%3Ay%2Cz{page}");
+            app.open_link(grooph_link::parse_query(&query).unwrap().unwrap());
+            let score = app.editor.doc().score().clone();
+            assert_eq!(score.section_mark(0), Some("A"), "{query}");
+            assert_eq!(score.section_mark(1), Some("R&B x:y,z"), "{query}");
+            let url = app.share_link_url().unwrap();
+            assert!(url.contains("&marks=1:A,2:R%26B+x%3Ay%2Cz"), "{url}");
+            let shared = grooph_link::parse_query(url.split_once('?').unwrap().1).unwrap().unwrap();
+            let Some(grooph_link::LinkContent::Score(back)) = shared.content else {
+                panic!("{url}")
+            };
+            assert_eq!(back.annotations(), score.annotations(), "{url}");
+        }
+    }
+
+    #[test]
     fn a_link_strum_plays_for_the_session_and_is_shared_with_its_chords() {
         use super::Grooph;
         use grooph_measure::ChordStyle;

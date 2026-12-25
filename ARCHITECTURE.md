@@ -500,7 +500,10 @@ spread across callers.
 - `grooph_link` (`crates/link`): query parameters `bpm`, `r`, `ts`,
   `groups` (the grouping of `ts`, `ts=7/8&groups=3+2+2`; `ts` takes no
   grouping of its own), `swing`, `su` and the generator's `sub`, `lvl`, `bars`, `space`, `seed` (seeded
-  `Rng`, so a link reproduces the same exercise). `parse_query` reads them,
+  `Rng`, so a link reproduces the same exercise). A score's section marks
+  travel in `marks=1:A,9:Chorus` (#402), not in `r`: the known ones only,
+  refused rather than cleaned when bad; older builds ignore the parameter.
+  `parse_query` reads them,
   `SharedLink::to_url` writes them. The app reads the link once at startup
   (`Grooph::open_link_from_url`), then removes it from the address bar. A
   `ts` link on its own opens the Metronome tab with that meter (and its

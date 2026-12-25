@@ -58,6 +58,12 @@
             "schema": { "type": "string", "enum": ["lower", "both"] }
           },
           {
+            "name": "marks",
+            "in": "query",
+            "description": "Section marks of the rhythm in `r` (names of its parts such as `A`, `Verse`, `Fill`, at the start of a bar): `bar:text` items separated by `,`, bars counted from 1, e.g. `1:A,5:Chorus`. The text is percent-encoded, `,` and `:` in it too. A bar past the rhythm, a bar named twice or an empty name is an error. Needs `r`.",
+            "schema": { "type": "string" }
+          },
+          {
             "name": "sub",
             "in": "query",
             "description": "Generator: subdivision of the random rhythm (`3` = triplets).",

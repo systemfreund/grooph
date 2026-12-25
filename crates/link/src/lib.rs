@@ -23,6 +23,7 @@
 //! | `chords`  | A chord progression ([`ChordProgression`]): bars separated by `|`, chords in a bar by `+` (a space); with `ts` or `r`, or on its own; not with the generator. Its bars loop independently of the score's length |
 //! | `strum`   | The strum pattern of `chords` ([`StrumPattern`]): one bar in the rhythm notation, each note a stroke, `r:` a rest, `>` an accent, `@D` or `@U` the direction; only with `chords`. Absent: the chords sound all at once |
 //! | `strumms` | The spread of a stroke in milliseconds, 0-100, default 15; only with `strum` |
+//! | `marks`   | The section marks of `r`'s score ([`Score::annotations`]): `bar:text` items separated by `,`, e.g. `1:A,9:Chorus`; bars count from 1 in digits without a leading zero, the text percent-encoded (`,` and `:` in it too). Needs `r`; only one `marks`. A bar past the score, a bar marked twice or an empty text is an error ([`Score::set_section`]). Older builds ignore it and open the score without marks |
 //! | `p`       | The page `r` was shared from: `score` for the score tab, where it opens again ([`SharedLink::score_tab`]); without it a rhythm of the one line opens on the practice page, a kit's on the score tab |
 //!
 //! Any of `sub`, `lvl`, `bars`, `space` or `seed` selects the generator;
@@ -53,8 +54,8 @@ use grooph_measure::notation::{
 use grooph_measure::swing::{MAX_SWING_PERCENT, MIN_SWING_PERCENT, Swing, SwingUnit};
 use grooph_measure::tempo::{DEFAULT_BPM, MAX_BPM, MIN_BPM};
 use grooph_measure::{
-    ChordStyle, HiddenRests, Measure, ParseTimeSignatureError, Score, StaffKind, StrumPattern,
-    TimeSignature,
+    ChordStyle, HiddenRests, MarkError, Measure, MeasureIdx, ParseTimeSignatureError, Payload,
+    Score, StaffKind, StrumPattern, TimeSignature,
 };
 use std::fmt::Write as _;
 
@@ -141,10 +142,12 @@ fn parse_query_with_default_version(
     let mut stated = None;
     let mut strum = None;
     let mut strum_spread = None;
+    // `marks` as written, split into items before its texts are decoded.
+    let mut marks: Option<&str> = None;
 
     for pair in query.trim_start_matches('?').split('&').filter(|p| !p.is_empty()) {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let value = percent_decode(value);
+        let (key, raw) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = percent_decode(raw);
         match key {
             "v" => version = parse_in_range("v", &value, 1, LINK_VERSION)?,
             "bpm" => bpm = Some(parse_in_range("bpm", &value, MIN_BPM, MAX_BPM)?),
@@ -171,6 +174,12 @@ fn parse_query_with_default_version(
             "p" => score_tab = parse_page(&value)?,
             "chords" => chords = Some(value),
             "strum" => strum = Some(value),
+            // Raw: an encoded `,` or `:` in a text is no separator.
+            "marks" => {
+                if marks.replace(raw).is_some() {
+                    return Err("marks: given twice; write all marks in one marks parameter".into());
+                }
+            }
             "strumms" => {
                 strum_spread = Some(parse_in_range("strumms", &value, 0, MAX_STRUM_SPREAD_MS)?)
             }
@@ -192,6 +201,9 @@ fn parse_query_with_default_version(
 
     if hidden_rests.is_some() && rhythm.is_none() {
         return Err("hiderests needs a rhythm (r)".into());
+    }
+    if marks.is_some() && rhythm.is_none() {
+        return Err("marks needs a rhythm (r)".into());
     }
     if score_tab && rhythm.is_none() {
         return Err("p needs a rhythm (r)".into());
@@ -225,6 +237,9 @@ fn parse_query_with_default_version(
         let (mut score, tempo) = parse_score_stated(&text).map_err(|e| format!("rhythm: {e}"))?;
         stated = tempo;
         score.hidden_rests = hidden_rests.unwrap_or_default();
+        if let Some(raw) = marks {
+            apply_marks(&mut score, parse_marks(raw)?)?;
+        }
         Some(LinkContent::Score(score))
     } else if generator {
         let defaults = GeneratorSettings::default();
@@ -304,6 +319,95 @@ fn parse_query_with_default_version(
             chord_style,
         }))
     }
+}
+
+/// One item of `marks`: the bar (an index) and its decoded text, and the
+/// item as written, decoded, for the errors.
+struct MarkItem {
+    bar: MeasureIdx,
+    text: String,
+    item: String,
+}
+
+/// The items of `marks`' raw value: split on its raw `,` and each at its
+/// first raw `:`, then decoded, so an encoded `,` or `:` stays in a text.
+/// A bar is digits from 1 without a leading zero.
+fn parse_marks(raw: &str) -> Result<Vec<MarkItem>, String> {
+    raw.split(',')
+        .map(|raw_item| {
+            if raw_item.is_empty() {
+                return Err("marks: an empty item; expected bar:text such as 9:Chorus".to_owned());
+            }
+            let item = percent_decode(raw_item);
+            let Some((raw_bar, raw_text)) = raw_item.split_once(':') else {
+                return Err(format!("marks: '{item}' is not bar:text, such as 9:Chorus"));
+            };
+            let bar = Some(raw_bar)
+                .filter(|b| b.bytes().all(|c| c.is_ascii_digit()) && !b.starts_with('0'))
+                .and_then(|b| b.parse::<MeasureIdx>().ok())
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| {
+                    format!(
+                        "marks: bar '{}' in '{item}' must be a bar number from 1, digits only",
+                        percent_decode(raw_bar)
+                    )
+                })?;
+            Ok(MarkItem { bar: bar - 1, text: percent_decode(raw_text), item })
+        })
+        .collect()
+}
+
+/// Mark `score` with `items`, in their order, through the checks of
+/// [`Score::set_section`]; a bar marked twice is an error naming both
+/// items, not a replacement.
+fn apply_marks(score: &mut Score, items: Vec<MarkItem>) -> Result<(), String> {
+    let mut applied: Vec<(MeasureIdx, String)> = Vec::new();
+    for MarkItem { bar, text, item } in items {
+        if let Some((_, first)) = applied.iter().find(|(b, _)| *b == bar) {
+            return Err(format!("marks: bar {} has two marks ('{first}' and '{item}')", bar + 1));
+        }
+        score.set_section(bar, &text).map_err(|e| match e {
+            MarkError::NoSuchBar => format!(
+                "marks: bar {} in '{item}' is past the score's {} bars",
+                bar + 1,
+                score.len()
+            ),
+            MarkError::Empty => format!("marks: '{item}' has no text"),
+        })?;
+        applied.push((bar, item));
+    }
+    Ok(())
+}
+
+/// The value of `marks` for `score`, encoded: `1:A,9:Chorus`; `None`
+/// without marks. Only the marks this build knows: a newer build's
+/// annotations are left out.
+fn marks_value(score: &Score) -> Option<String> {
+    let items: Vec<String> = score
+        .annotations()
+        .iter()
+        .map(|annotation| {
+            let Payload::Section(text) = &annotation.payload;
+            format!("{}:{}", annotation.at.bar() + 1, encode_mark_text(text))
+        })
+        .collect();
+    (!items.is_empty()).then(|| items.join(","))
+}
+
+/// A mark's text for `marks`: the unreserved bytes as they are, a space as
+/// `+`, every other byte (`,` and `:` too) as `%XX`.
+fn encode_mark_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 /// The meter of `ts`, without a grouping: that is `groups`.
@@ -495,12 +599,18 @@ impl SharedLink {
                 if let Some(code) = hidden_rests_code(score.hidden_rests) {
                     params.push(("hiderests", code.into()));
                 }
+                if let Some(marks) = marks_value(&score) {
+                    params.push(("marks", marks));
+                }
                 params.push(("p", "score".into()));
             }
             Some(LinkContent::Score(score)) => {
                 params.push(("r", format_score(score)?));
                 if let Some(code) = hidden_rests_code(score.hidden_rests) {
                     params.push(("hiderests", code.into()));
+                }
+                if let Some(marks) = marks_value(score) {
+                    params.push(("marks", marks));
                 }
             }
             Some(LinkContent::Metronome(ts)) => push_meter(&mut params, *ts),
@@ -556,10 +666,12 @@ impl SharedLink {
         }
         let query: Vec<String> = params
             .iter()
-            .map(|(k, v)| {
+            .map(|(k, v)| match *k {
+                // Encoded item by item: its `,` and `:` are separators.
+                "marks" => format!("{k}={v}"),
                 // A bar line stays readable in the chord progression.
-                let keep: &[u8] = if *k == "chords" { b"|" } else { b"" };
-                format!("{k}={}", percent_encode(v, keep))
+                "chords" => format!("{k}={}", percent_encode(v, b"|")),
+                _ => format!("{k}={}", percent_encode(v, b"")),
             })
             .collect();
         Some(format!("{base}?{}", query.join("&")))
@@ -1858,6 +1970,364 @@ mod tests {
             assert_eq!(link.bpm, Some(want), "{query}");
             assert_eq!(score.start_bpm(), want, "{query}");
             assert!(!score.has_tempo_changes(), "{query}");
+        }
+    }
+
+    // #402: section marks in shared links (`marks=`).
+
+    /// A one-line 4/4 score of `bars` bars of quarters.
+    fn quarter_bars(bars: usize) -> Score {
+        parse_score(&format!("4/4 {}", vec!["q q q q"; bars].join(" | "))).unwrap()
+    }
+
+    /// `quarter_bars(bars)` as the value of `r`.
+    fn quarter_bars_query(bars: usize) -> String {
+        format!("4/4+{}", vec!["q+q+q+q"; bars].join("+|+"))
+    }
+
+    /// `score` with the section marks `marks` (bar index, text).
+    fn marked(mut score: Score, marks: &[(usize, &str)]) -> Score {
+        for &(bar, text) in marks {
+            score.set_section(bar, text).unwrap();
+        }
+        score
+    }
+
+    /// The URL of `score` as shared from the score tab or practice.
+    fn score_url(score: &Score, score_tab: bool) -> String {
+        let link = SharedLink {
+            bpm: (!score_tab).then_some(90),
+            content: Some(LinkContent::Score(score.clone())),
+            score_tab,
+            ..SharedLink::default()
+        };
+        link.to_url("/").unwrap()
+    }
+
+    /// The raw value of `key` in `url`, if it has one.
+    fn raw_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+        let query = url.split_once('?')?.1;
+        query.split('&').find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+    }
+
+    /// A random mark text: trimmed, not empty, from an alphabet full of the
+    /// bytes a query gives meaning to, and non-ASCII.
+    fn random_mark_text(rng: &mut Rng) -> String {
+        const ALPHABET: [&str; 22] = [
+            " ", ",", ":", "&", "%", "+", "=", "|", "?", "#", "/", "@", ";", "a", "Z", "1", "-",
+            ".", "ä", "é", "🎵", "♩",
+        ];
+        let text: String = (0..1 + rng.below(8)).map(|_| ALPHABET[rng.below(22)]).collect();
+        let text = text.trim();
+        if text.is_empty() { "x".to_owned() } else { text.to_owned() }
+    }
+
+    /// A random score of the generator with random section marks.
+    fn random_marked_score(rng: &mut Rng) -> Score {
+        let mut score = random_score(rng);
+        for bar in 0..score.len() {
+            if rng.chance(0.7) {
+                let text = random_mark_text(rng);
+                score.set_section(bar, &text).unwrap();
+            }
+        }
+        score
+    }
+
+    #[test]
+    fn section_marks_round_trip_with_text_holding_the_query_separators_and_unicode() {
+        let texts = [
+            "Verse 1",
+            "a,b",
+            "x:y",
+            "R&B",
+            "100%",
+            "1+1",
+            "k=v",
+            "A|B",
+            "Strophe ä",
+            "🎵 Coda",
+            "all , : & % + = | ä and spaces",
+        ];
+        let line = quarter_bars(texts.len());
+        let kit = parse_score(&format!(
+            "kit 4/4 {}",
+            vec!["H:q S-H:q H:q S-H:q ; K:h K:h"; texts.len()].join(" | ")
+        ))
+        .unwrap();
+        for base in [line, kit] {
+            let marks: Vec<(usize, &str)> = texts.iter().copied().enumerate().collect();
+            let score = marked(base, &marks);
+            for score_tab in [false, true] {
+                let url = score_url(&score, score_tab);
+                assert_eq!(url.matches("marks=").count(), 1, "{url}");
+                let value = raw_param(&url, "marks").expect(&url);
+                let items: Vec<&str> = value.split(',').collect();
+                assert_eq!(items.len(), texts.len(), "one item per mark: {url}");
+                for (i, item) in items.iter().enumerate() {
+                    let (bar, text) = item.split_once(':').expect(&url);
+                    assert_eq!(bar, (i + 1).to_string(), "{url}");
+                    assert!(
+                        !text.contains([',', ':', '&', '=', '|', ' ']),
+                        "the text of item {item} must be encoded: {url}"
+                    );
+                }
+                let (_, opened) = opened_score(url.strip_prefix("/?").unwrap());
+                assert_eq!(opened.annotations(), score.annotations(), "{url}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hand_written_marks_link_opens_with_its_marks_in_bar_order_and_trimmed() {
+        let query = format!("v=2&r={}&marks=2:B,1:+A+", quarter_bars_query(2));
+        let (_, opened) = opened_score(&query);
+        assert_eq!(opened.section_mark(0), Some("A"), "{query}");
+        assert_eq!(opened.section_mark(1), Some("B"), "{query}");
+        assert_eq!(opened.annotations().len(), 2, "{query}");
+        let url = score_url(&opened, false);
+        assert_eq!(raw_param(&url, "marks"), Some("1:A,2:B"), "{url}");
+    }
+
+    #[test]
+    fn a_mark_bar_must_be_digits_from_one_without_sign_or_leading_zero() {
+        let r = quarter_bars_query(2);
+        for bar in ["+1", "%2B1", "01", "0", "-1", "x", "", "%31", "99999999999999999999999"] {
+            let query = format!("v=2&r={r}&marks={bar}:A");
+            let error = parse_query(&query).expect_err(&query);
+            assert!(error.starts_with("marks:"), "{query}: {error}");
+            assert!(error.contains("bar number"), "{query}: {error}");
+        }
+        assert!(parse_query(&format!("v=2&r={r}&marks=2:A")).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_second_marks_parameter_refuses_the_whole_link() {
+        let r = quarter_bars_query(2);
+        for query in
+            [format!("v=2&r={r}&marks=1:A&marks=2:B"), format!("v=2&marks=1:A&r={r}&marks=1:A")]
+        {
+            let error = parse_query(&query).expect_err(&query);
+            assert!(error.contains("given twice"), "{query}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_marks_link_from_the_app_opens_its_marks_in_the_score() {
+        let query = format!("v=2&r={}&marks=1:Intro,2:Verse+1&p=score", quarter_bars_query(2));
+        let (_, opened) = opened_score(&query);
+        assert_eq!(opened.section_mark(0), Some("Intro"), "{query}");
+        assert_eq!(opened.section_mark(1), Some("Verse 1"), "{query}");
+    }
+
+    #[test]
+    fn law_link_round_trip_over_random_scores_and_section_marks() {
+        let mut rng = Rng::new(402);
+        for i in 0..300 {
+            let score = random_marked_score(&mut rng);
+            let score_tab = rng.chance(0.5);
+            let url = score_url(&score, score_tab);
+            let context = format!("score {i}: {url}");
+            let (_, opened) = opened_score(url.strip_prefix("/?").unwrap());
+            assert_eq!(opened.annotations(), score.annotations(), "{context}");
+            assert!(opened.measures() == score.measures(), "{context}");
+            if !score.annotations().is_empty() {
+                assert_eq!(url.matches("marks=").count(), 1, "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn law_no_marks_no_parameter_over_fixed_and_random_scores() {
+        // The URLs of these scores as written before #402.
+        let mut kit = parse_score("kit 4/4 H:q S-H:q H:q S-H:q ; K:h K:h").unwrap();
+        kit.hidden_rests = HiddenRests::Lower;
+        let fixed = [
+            (parse_score("4/4 q q e e q").unwrap(), false, "/?v=2&bpm=90&r=4/4+q+q+e+e+q"),
+            (
+                kit,
+                true,
+                "/?v=2&r=4/4+%E2%99%A9%3D120+H:q+S-H:q+H:q+S-H:q+%3B+K:h+K:h&hiderests=lower&p=score",
+            ),
+            (
+                parse_score("3/4 q q q | ♩=140 4/4 h h").unwrap(),
+                true,
+                "/?v=2&r=3/4+%E2%99%A9%3D120+q+q+q+%7C+4/4+%E2%99%A9%3D140+h+h&p=score",
+            ),
+        ];
+        for (score, score_tab, want) in fixed {
+            assert_eq!(score_url(&score, score_tab), want);
+        }
+        let mut rng = Rng::new(4020);
+        for i in 0..200 {
+            let score = random_score(&mut rng);
+            let url = score_url(&score, rng.chance(0.5));
+            assert!(raw_param(&url, "marks").is_none(), "score {i}: {url}");
+        }
+    }
+
+    #[test]
+    fn law_marks_need_a_rhythm_over_queries_without_one() {
+        let without_rhythm = [
+            "v=2&ts=4/4",
+            "v=2&ts=7/8&groups=3+2+2",
+            "v=2&sub=8",
+            "v=2&sub=16&lvl=3&bars=4&seed=42",
+            "v=2&bpm=90",
+            "v=2&swing=66",
+            "v=2&chords=Am|F",
+            "v=2&ts=4/4&poly=3:2",
+            "",
+        ];
+        let marks = ["1:A", "1:A,2:B", "1:R%26B", "9:x", "0:A", "1:"];
+        for base in without_rhythm {
+            for value in marks {
+                for query in [format!("{base}&marks={value}"), format!("marks={value}&{base}")] {
+                    let error = parse_query(&query).expect_err(&query);
+                    assert!(error.contains("marks needs a rhythm (r)"), "{query}: {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn law_marks_once_over_repeated_parameters() {
+        let mut rng = Rng::new(4021);
+        for i in 0..100 {
+            let bars = 1 + rng.below(4);
+            let mut pairs = vec![format!("r={}", quarter_bars_query(bars)), "v=2".to_owned()];
+            for _ in 0..2 + rng.below(2) {
+                let bar = 1 + rng.below(bars);
+                let text = strict_percent_encode(&random_mark_text(&mut rng));
+                pairs.push(format!("marks={bar}:{text}"));
+            }
+            // Shuffle: the copies may stand anywhere.
+            for j in (1..pairs.len()).rev() {
+                pairs.swap(j, rng.below(j + 1));
+            }
+            let query = pairs.join("&");
+            let error = parse_query(&query).expect_err(&format!("query {i}: {query}"));
+            assert!(error.contains("given twice"), "query {i}: {query}: {error}");
+        }
+    }
+
+    #[test]
+    fn law_bad_mark_is_refused_by_name_over_generated_bad_items() {
+        let mut rng = Rng::new(4022);
+        for i in 0..100 {
+            let bars = 1 + rng.below(4);
+            // Valid marks first, then a bad item among them.
+            let mut good = Vec::new();
+            for bar in 1..=bars {
+                if rng.chance(0.5) {
+                    let text = strict_percent_encode(&random_mark_text(&mut rng));
+                    good.push(format!("{bar}:{text}"));
+                }
+            }
+            let marked_bar = good.first().map(|item| item.split_once(':').unwrap().0.to_owned());
+            // (raw item, the item as the error quotes it, decoded)
+            let past = format!("{}:Coda", bars + 1 + rng.below(9));
+            let mut bad: Vec<(String, String)> = vec![
+                (past.clone(), past),
+                (format!("{bars}:"), format!("{bars}:")),
+                (format!("{bars}:+++"), format!("{bars}:   ")),
+                ("Chorus".to_owned(), "Chorus".to_owned()),
+                ("01:A".to_owned(), "01:A".to_owned()),
+                ("0:A".to_owned(), "0:A".to_owned()),
+                ("%2B1:A".to_owned(), "+1:A".to_owned()),
+                ("x:A".to_owned(), "x:A".to_owned()),
+            ];
+            if let Some(bar) = marked_bar {
+                bad.push((format!("{bar}:Again"), format!("{bar}:Again")));
+            }
+            let (raw, named) = &bad[rng.below(bad.len())];
+            let mut items = good.clone();
+            items.insert(rng.below(items.len() + 1), raw.clone());
+            let query = format!("v=2&r={}&marks={}", quarter_bars_query(bars), items.join(","));
+            let context = format!("query {i}: {query}");
+            let error = parse_query(&query).expect_err(&context);
+            assert!(error.starts_with("marks:"), "{context}: {error}");
+            assert!(error.contains(named.as_str()), "{context}: {error} does not name {named:?}");
+        }
+        // An empty item is named as such.
+        let r = quarter_bars_query(2);
+        for value in ["", "1:A,,2:B", "1:A,"] {
+            let query = format!("v=2&r={r}&marks={value}");
+            let error = parse_query(&query).expect_err(&query);
+            assert!(error.starts_with("marks:"), "{query}: {error}");
+            assert!(error.contains("empty item"), "{query}: {error}");
+        }
+    }
+
+    #[test]
+    fn law_bad_mark_is_refused_by_name_with_both_items_of_a_bar_marked_twice() {
+        // The duplicate error names both items of the bar, in either order,
+        // also where the first of them is the bad-looking one.
+        let mut rng = Rng::new(4024);
+        for i in 0..100 {
+            let bars = 1 + rng.below(4);
+            let bar = 1 + rng.below(bars);
+            let first = format!("{bar}:{}", random_mark_text(&mut rng));
+            let second = format!("{bar}:{}", random_mark_text(&mut rng));
+            let mut items: Vec<String> =
+                (1..=bars).filter(|&b| b != bar).map(|b| format!("{b}:S{b}")).collect();
+            let at = rng.below(items.len() + 1);
+            items.insert(at, second.clone());
+            items.insert(rng.below(at + 1), first.clone());
+            let encoded: Vec<String> = items
+                .iter()
+                .map(|item| {
+                    let (b, text) = item.split_once(':').unwrap();
+                    format!("{b}:{}", strict_percent_encode(text))
+                })
+                .collect();
+            let query = format!("v=2&r={}&marks={}", quarter_bars_query(bars), encoded.join(","));
+            let context = format!("query {i}: {query}");
+            let error = parse_query(&query).expect_err(&context);
+            assert!(error.starts_with("marks:"), "{context}: {error}");
+            assert!(error.contains(&format!("'{first}'")), "{context}: {error}");
+            assert!(error.contains(&format!("'{second}'")), "{context}: {error}");
+            assert!(error.contains(&format!("bar {bar} has two marks")), "{context}: {error}");
+        }
+    }
+
+    /// `score` as saved, with the RON annotations `entries` written into it.
+    fn saved_with_annotations(score: &Score, entries: &[String]) -> Score {
+        let saved = ron::to_string(score).unwrap();
+        assert!(saved.starts_with('(') && !saved.contains("annotations"), "{saved}");
+        ron::from_str(&format!("(annotations:[{}],{}", entries.join(","), &saved[1..])).unwrap()
+    }
+
+    #[test]
+    fn law_foreign_annotations_stay_out_over_random_saved_scores() {
+        use grooph_measure::{Address, Annotation, Payload};
+        let mut rng = Rng::new(4023);
+        for i in 0..100 {
+            let plain = random_score(&mut rng);
+            let mut entries = Vec::new();
+            let mut known = Vec::new();
+            for bar in 0..plain.len() {
+                if rng.chance(0.5) {
+                    let text = random_mark_text(&mut rng);
+                    let annotation =
+                        Annotation { at: Address::Bar(bar), payload: Payload::Section(text) };
+                    entries.push(ron::to_string(&annotation).unwrap());
+                    known.push(annotation);
+                }
+                if rng.chance(0.5) {
+                    // A payload of a newer build.
+                    entries.push(format!("(at:Bar({bar}),payload:Cue(\"x{bar}\"))"));
+                }
+            }
+            let score = saved_with_annotations(&plain, &entries);
+            assert_eq!(score.annotations(), known.as_slice(), "score {i}");
+            let url = score_url(&score, rng.chance(0.5));
+            let context = format!("score {i}: {url}");
+            assert_eq!(raw_param(&url, "marks").is_some(), !known.is_empty(), "{context}");
+            assert!(!url.contains("Cue"), "{context}");
+            let (_, opened) = opened_score(url.strip_prefix("/?").unwrap());
+            assert_eq!(opened.annotations(), known.as_slice(), "{context}");
+            assert!(!ron::to_string(&opened).unwrap().contains("Cue"), "{context}");
         }
     }
 }

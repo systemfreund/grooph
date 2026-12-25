@@ -1790,6 +1790,7 @@ name = "grooph-link"
 version = "0.1.0"
 dependencies = [
  "grooph-measure",
+ "ron",
 ]
 
 [[package]]

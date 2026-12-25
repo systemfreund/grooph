@@ -125,6 +125,16 @@ mod tests {
     }
 
     #[test]
+    fn the_check_refuses_marks_without_a_rhythm_or_past_the_score_as_the_app_does() {
+        // A rhythm with its section marks opens, as in the app.
+        assert_eq!(check_query("v=2&r=q+q+q+q&marks=1:A"), None);
+        let alone = check_query("v=2&ts=4/4&marks=1:A").expect("marks needs a rhythm");
+        assert!(alone.contains("marks needs a rhythm (r)"), "{alone}");
+        let past = check_query("v=2&r=q+q+q+q&marks=2:B").expect("bar 2 is past the score");
+        assert!(past.starts_with("marks:") && past.contains("2:B"), "{past}");
+    }
+
+    #[test]
     fn a_link_that_sets_nothing_opens() {
         assert_eq!(check_query(""), None);
         assert_eq!(check_query("embed=mcp&theme=dark"), None);
