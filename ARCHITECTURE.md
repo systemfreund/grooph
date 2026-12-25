@@ -219,8 +219,8 @@ spread across callers.
   so later kinds (a note, a span, a run of bars; a label, hidden rests, a simile) are new variants and what is
   saved now keeps its form; today there is `Address::Bar` (the start of a bar) with `Payload::Section` (a
   rehearsal mark: "A", "Verse"). The field is private: the marks are sorted by bar, at most one per bar, each
-  in the score, their text trimmed and not empty (no length limit in the model; that is the editor's), set with
-  `set_section`/`clear_section`. A section's bars are derived, not stored: `section_at(bar)` gives the mark in
+  in the score, their text trimmed and not empty (no length limit in the model; that is the editor's,
+  `MAX_SECTION_MARK_CHARS`), set with `set_section`/`clear_section` (the bar menu's *Section mark…*). A section's bars are derived, not stored: `section_at(bar)` gives the mark in
   force from its bar to the bar before the next mark or the end; bars before the first mark are in none.
   Loading cleans the layer instead of refusing the score: marks past the end and empty ones are dropped, the
   rest trimmed and sorted, the first of a bar kept. An entry a newer build wrote (a variant this one does not
@@ -1193,7 +1193,14 @@ cleans up (every voice, greyed out where nothing would change; see
 clears the voice being edited. In the score tab it offers *Tempo change…* on every bar but bar 1 and
 *Remove tempo change* on a bar with one (`tempo_entries`); both, and a tap on a bar's mark "♩ = 96"
 (`PlacedTempoMark`, drawn left-aligned in the room above the bar, which a row gets only if one of its bars
-has a change), open the BPM picker for that bar (`Picker::BarTempo`). A modifier's cell is greyed out where it
+has a change), open the BPM picker for that bar (`Picker::BarTempo`). In Practice and the score tab (not the metronome,
+`section_mark_offered`) it offers *Section mark…* (#404, `section_mark.rs`, tool `measure.section_mark`, no key):
+a dialog (`Picker::SectionMark`, its text in `Dialogs::section_mark`, which `close_picker` ends) with one field,
+the bar's mark or empty with the next letter as hint (`next_section_letter`: after the highest single-letter
+mark, A with none, none after Z), at most `MAX_SECTION_MARK_CHARS` (24) characters. OK (disabled on a blank
+text, also Enter) sets or renames the mark, Remove (only on a marked bar) takes it away, each one undo step that
+keeps the cursor; an unchanged mark is no step. Cancel, Esc, a tap outside and back change nothing; the dialog
+swallows the shortcuts, so Esc does not also close the editor. A modifier's cell is greyed out where it
 would change nothing on the cursor's beat (`modifier_applies`, tried on a
 copy of the bar): an accent on a rest, a dot without room, a technique
 without the head or its instrument's. Accent, ghost and dot show the cursor's beat as they
@@ -1300,7 +1307,8 @@ If you add new tools/shortcuts, remember:
 - Editing: `crates/app/src/tool_palette.rs` (grid, applying a tool), `tools.rs` (tool registry, shortcuts),
   `kit_palette.rs` (the kit's instruments).
 - Annotations of a score (section marks): `crates/measure/src/annotation.rs`; the bar edits that move them in
-  `score.rs` (`insert`, `remove`, `truncate`, `push`), the shared index rule in `bar_range.rs`.
+  `score.rs` (`insert`, `remove`, `truncate`, `push`), the shared index rule in `bar_range.rs`. Editing them (the bar
+  menu's dialog): `crates/app/src/section_mark.rs`.
 - After a score or timing change: `crates/app/src/score_change.rs`. Call sites make the change, then report its
   kind to `score_changed` (`ScoreChange`: an edit or undo/redo, a replaced score and its `Origin`, Endless adding or
   dropping a bar, the tempo, the played timing, another document). It alone brings the accuracy session, the

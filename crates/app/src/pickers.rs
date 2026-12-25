@@ -62,6 +62,9 @@ pub(crate) enum Picker {
     Bpm,
     /// The tempo change of a bar of the score tab's score (#385).
     BarTempo(MeasureIdx),
+    /// The section mark of a bar of Practice's or the score tab's score:
+    /// set, rename or remove it (#404, see `crate::section_mark`).
+    SectionMark(MeasureIdx),
     Swing,
     /// What the staff shows while playing.
     Guide,
@@ -502,6 +505,7 @@ impl Grooph {
                 Picker::Bars => "Bars",
                 Picker::Bpm => "Tempo",
                 Picker::BarTempo(_) => "",
+                Picker::SectionMark(_) => "Section mark",
                 Picker::Swing => "Swing",
                 Picker::Guide => "Guide",
                 Picker::Counting => "Count labels",
@@ -530,6 +534,7 @@ impl Grooph {
             };
             match picker {
                 Picker::BarTempo(idx) => ui.heading(format!("Tempo from bar {}", idx + 1)),
+                Picker::SectionMark(idx) => ui.heading(format!("Section mark, bar {}", idx + 1)),
                 _ => ui.heading(title),
             };
             ui.add_space(8.0);
@@ -546,6 +551,7 @@ impl Grooph {
                     self.bpm_editor(ui, Some(idx));
                     false
                 }
+                Picker::SectionMark(idx) => self.section_mark_editor(ui, idx),
                 Picker::Swing => {
                     self.swing_choices(ui);
                     false
@@ -606,7 +612,9 @@ impl Grooph {
             ui.add_space(12.0);
             // The drum map list goes back to the device it belongs to.
             let done = if picker == Picker::DrumMap { "Back" } else { "Done" };
-            picked || wide_button(ui, done, 19.0, ROW_HEIGHT).clicked()
+            // The section mark dialog has its own OK / Remove / Cancel.
+            let own_buttons = matches!(picker, Picker::SectionMark(_));
+            picked || (!own_buttons && wide_button(ui, done, 19.0, ROW_HEIGHT).clicked())
         });
         let visible = platform::visible_rect(&ctx);
         let keyboard_up = visible.height() < ctx.content_rect().height() - 1.0;

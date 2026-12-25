@@ -460,6 +460,9 @@ pub(crate) struct Dialogs {
     pub(crate) voicing_prompt: Option<grooph_measure::Voicing>,
     /// The Songs picker's songbook and search (see `songs_panel`).
     pub(crate) songs: crate::songs_panel::SongsDialog,
+    /// The section mark dialog's text while it is open (see
+    /// `Picker::SectionMark`, #404).
+    pub(crate) section_mark: Option<crate::section_mark::SectionMarkEdit>,
 }
 
 impl Dialogs {
@@ -473,7 +476,7 @@ impl Dialogs {
 
     /// Closes the open picker: the one that opened it comes back. Ends what
     /// lives only while a picker is open (tap tempo, the drum map list's
-    /// listening, a pending confirmation).
+    /// listening, a pending confirmation, the section mark's text).
     pub(crate) fn close_picker(&mut self) {
         if self.picker.take() == Some(Picker::DrumMap) {
             self.drum_map = None;
@@ -482,6 +485,7 @@ impl Dialogs {
         self.delete_drum_map = None;
         self.tap_tempo.reset();
         self.tempo_edit = None;
+        self.section_mark = None;
     }
 }
 

@@ -32,6 +32,7 @@ mod play_along;
 mod play_along_settings;
 mod playback_clock;
 mod score_change;
+mod section_mark;
 mod settings;
 mod settings_panel;
 mod share;

@@ -12,8 +12,13 @@ impl Grooph {
         }
         ui.input(|i| {
             // The bar's meter picker swallows the shortcuts, as its dialog
-            // did: no edits behind it; it closes itself.
-            if self.ui.dialogs.picker == Some(crate::pickers::Picker::BarMeter) {
+            // did: no edits behind it; it closes itself. So does the section
+            // mark dialog, also when its field lost the focus (Esc closes the
+            // dialog, not the editor).
+            if matches!(
+                self.ui.dialogs.picker,
+                Some(crate::pickers::Picker::BarMeter | crate::pickers::Picker::SectionMark(_))
+            ) {
                 return;
             }
             // During a calibration: no editing, but Space still stops

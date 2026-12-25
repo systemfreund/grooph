@@ -49,6 +49,9 @@ pub enum MetaOp {
     ResetMeasure,
     /// Open the picker that revoices the cursor's measure by a preset.
     Revoice,
+    /// Open the dialog that sets, renames or removes the section mark of
+    /// the cursor's bar (#404).
+    SectionMark,
 }
 
 /// Moving the picked instrument's heads to the other voice of the kit.
@@ -97,7 +100,9 @@ impl ToolKind {
             ToolKind::Delete(_) => true,
             ToolKind::Voice(_) => true,
             ToolKind::Edit(_) => false,
-            ToolKind::Meta(MetaOp::ChangeTimeSignature | MetaOp::Revoice) => false,
+            ToolKind::Meta(MetaOp::ChangeTimeSignature | MetaOp::Revoice | MetaOp::SectionMark) => {
+                false
+            }
             ToolKind::Navigate(_) => false,
         }
     }
@@ -202,6 +207,7 @@ pub enum ToolId {
     MetaResetMeasure,
     MetaChangeTimeSignature,
     MeasureRevoice,
+    MeasureSectionMark,
     ModifyVoiceSwap,
     ModifyVoiceSwapOne,
     EditDeleteForward,
@@ -255,6 +261,7 @@ impl ToolId {
             ToolId::MetaResetMeasure => "meta.reset_measure",
             ToolId::MetaChangeTimeSignature => "meta.change_time_signature",
             ToolId::MeasureRevoice => "measure.revoice",
+            ToolId::MeasureSectionMark => "measure.section_mark",
             ToolId::ModifyVoiceSwap => "modify.voice.swap",
             ToolId::ModifyVoiceSwapOne => "modify.voice.swap_one",
             ToolId::EditDeleteForward => "edit.delete.forward",
@@ -678,6 +685,14 @@ pub fn all_tools() -> &'static [Tool] {
             id: ToolId::MeasureRevoice,
             label: "Revoice measure…",
             kind: ToolKind::Meta(MetaOp::Revoice),
+            shortcuts: &[],
+            show_in_palette: false,
+        },
+        // The bar menu's "Section mark…" (#404); no key yet.
+        Tool {
+            id: ToolId::MeasureSectionMark,
+            label: "Section mark…",
+            kind: ToolKind::Meta(MetaOp::SectionMark),
             shortcuts: &[],
             show_in_palette: false,
         },

@@ -22,7 +22,8 @@ impl Grooph {
             ui.collapsing("Mouse/Finger controls", |ui| {
                 let text = RichText::new(
                     "Click/Tap: Move cursor
-Drag: Move cursor",
+Drag: Move cursor
+Long press/Right click on a bar, or \"⋯\": Bar menu (clean up, section mark, tempo, duplicate, clear, delete)",
                 )
                 .monospace()
                 .size(16.0);
@@ -70,6 +71,7 @@ fn help_label(tool: &Tool) -> &'static str {
         ToolKind::Meta(MetaOp::ResetMeasure) => "Reset measure",
         ToolKind::Meta(MetaOp::ChangeTimeSignature) => "Change time signature",
         ToolKind::Meta(MetaOp::Revoice) => "Revoice measure",
+        ToolKind::Meta(MetaOp::SectionMark) => "Section mark",
         ToolKind::Delete(DeleteOp::Forward) => "Delete note (forward)",
         ToolKind::Delete(DeleteOp::Backward) => "Delete note (backward)",
         ToolKind::Navigate(NavOp::Left) => "Move cursor left",
